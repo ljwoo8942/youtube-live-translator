@@ -58,6 +58,7 @@ export type RuntimeMessage =
       sourceLanguage?: string;
       contentMode?: string;
       speakerTurnDetection?: boolean;
+      realtimeTranslation?: RealtimeTranslationCapture;
       ensureTabCapturePermission?: boolean;
       target?: "offscreen";
     }
@@ -75,6 +76,7 @@ export type RuntimeMessage =
       sourceLanguage?: string;
       contentMode?: string;
       speakerTurnDetection?: boolean;
+      realtimeTranslation?: RealtimeTranslationCapture;
       startIfMissing?: boolean;
       target?: "offscreen";
     }
@@ -85,6 +87,7 @@ export type RuntimeMessage =
   | { type: "AUDIO_CHUNK"; tabId: number; videoId: string; audioBase64: string; mimeType: string }
   | { type: "AUDIO_TRANSCRIPT"; tabId: number; videoId: string; segment: CaptionSegment }
   | { type: "STREAM_STT_TRANSCRIPT"; tabId: number; videoId: string; segment: CaptionSegment; isFinal: boolean }
+  | { type: "REALTIME_TRANSLATION_TEXT"; tabId: number; videoId: string; translationConfigRevision: number; text: string }
   | { type: "AUDIO_CAPTURE_STATUS"; state: string; error?: string; tabId?: number; videoId?: string; statusText?: string }
   | {
       type: "LYRICS_ASSIST_STATUS";
@@ -115,6 +118,11 @@ export type RuntimeMessage =
   | { type: "GET_PAGE_CAPTION_SNAPSHOT"; videoId: string }
   | { type: "PREPARE_CAPTION_LYRICS_ASSIST"; videoId: string }
   | { type: "GET_TAB_STATUS" };
+
+export type RealtimeTranslationCapture = {
+  clientSecret: string;
+  translationConfigRevision: number;
+};
 
 export type MessageResponse<T = unknown> =
   | ({ ok: true } & T)

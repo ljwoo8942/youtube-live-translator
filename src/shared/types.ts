@@ -16,7 +16,7 @@ export type PageCaptionSnapshot = {
 export type TranslationProvider = "openai" | "ollama" | "lmStudio";
 export type AiEndpointMode = "chat" | "responses";
 export type ApiAuthHeaderMode = "bearer" | "xApiKey" | "none";
-export type SttProvider = "openai" | "lmStudio" | "whisper";
+export type SttProvider = "openai" | "lmStudio" | "whisper" | "realtimeTranslate";
 export type ContentMode = "auto" | "spoken" | "live" | "lyrics";
 
 export type CaptionSource = "youtubeTimedText" | "youtubeDom" | "audioStt";

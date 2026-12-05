@@ -72,15 +72,23 @@ test("a stop queued for the previous video cannot release a reconfigured capture
 function workerHarness({
   model = "qwen3-asr-0.6b", baseUrl = "http://127.0.0.1:8765/v1", hostError,
   sttProvider = "whisper", initiallyListening = false, nativePermission = true, navigateWhenReady = false,
-  captureStopFails = false
+  captureStopFails = false, openAiKey = "test-key"
 } = {}) {
   const commands = [];
   const events = [];
+  const transports = [];
+  const tabMessages = [];
+  const realtimeRequests = [];
   let listening = initiallyListening;
   let tabUrl = "https://chzzk.naver.com/video/123456";
   let offscreenOpen = false;
   let capture;
   let port;
+  const captureState = (message) => ({
+    mode: message.realtimeTranslation ? "realtime" : "stream",
+    activeTabId: message.tabId, activeVideoId: message.videoId,
+    realtimeTranslationRevision: message.realtimeTranslation?.translationConfigRevision
+  });
   const runtime = {
     id: extensionId,
     getURL: (path) => `chrome-extension://${extensionId}/${path}`,
@@ -90,10 +98,13 @@ function workerHarness({
       if (message.type === "GET_OFFSCREEN_AUDIO_STATE") return { ok: true, recording: Boolean(capture), ...capture };
       if (message.type === "START_AUDIO_CAPTURE" && message.target === "offscreen") {
         events.push("capture");
-        capture = { mode: "stream", activeTabId: message.tabId, activeVideoId: message.videoId };
+        transports.push(message);
+        capture = captureState(message);
       }
       if (message.type === "RECONFIGURE_AUDIO_CAPTURE" && message.target === "offscreen") {
         events.push("reconfigure");
+        transports.push(message);
+        capture = captureState(message);
         return { ok: true, mode: capture?.mode };
       }
       if (message.type === "STOP_AUDIO_CAPTURE" && message.target === "offscreen" &&
@@ -135,7 +146,7 @@ function workerHarness({
   };
   const storage = {
     translatorSettings: {
-      officialCaptionPolicyVersion: 1, sttProvider, whisper: { model, baseUrl }, openai: { apiKey: "test-key" }
+      officialCaptionPolicyVersion: 1, sttProvider, whisper: { model, baseUrl }, openai: { apiKey: openAiKey }
     },
     translatorSettingsRevision: 1,
     translatorTranslationConfigRevision: 1
@@ -144,7 +155,8 @@ function workerHarness({
     runtime,
     storage: { local: { setAccessLevel: async () => {}, get: async () => storage }, onChanged: event() },
     tabs: {
-      query: async () => [], get: (id, callback) => callback({ id, url: tabUrl }), sendMessage: async () => ({ ok: true }),
+      query: async () => [], get: (id, callback) => callback({ id, url: tabUrl }),
+      sendMessage: async (_tabId, message) => { tabMessages.push(message); return { ok: true }; },
       onActivated: event(), onUpdated: event(), onRemoved: event()
     },
     offscreen: { createDocument: async () => { offscreenOpen = true; } },
@@ -156,17 +168,25 @@ function workerHarness({
   };
   vm.runInNewContext(workerScript, {
     chrome, console, URL, AbortController, DOMException, TypeError, Response, setTimeout, clearTimeout,
-    fetch: async (target) => {
+    fetch: async (target, init) => {
       const path = new URL(target).pathname;
       events.push(path);
+      if (path === "/v1/realtime/translations/client_secrets") {
+        realtimeRequests.push({ target, authorization: init.headers.Authorization, body: JSON.parse(init.body) });
+        return Response.json({ value: "test-ephemeral-secret" });
+      }
       if (!listening) throw new TypeError("Failed to fetch");
       return new Response('{"ok":true}');
     }
   });
   return {
-    commands, events,
+    commands, events, transports, tabMessages, realtimeRequests,
     closeServer: () => { listening = false; },
     navigate: (url) => { tabUrl = url; },
+    updateSettings: (patch) => {
+      Object.assign(storage.translatorSettings, patch);
+      storage.translatorTranslationConfigRevision += 1;
+    },
     disconnect: () => port.onDisconnect.emit(),
     capture: (sender = popup) => new Promise((resolve) => {
       runtime.onMessage.emit({
@@ -178,11 +198,74 @@ function workerHarness({
         type: "STOP_AUDIO_CAPTURE", tabId: 7, videoId: "chzzk:video:123456", ...payload
       }, sender, resolve);
     }),
+    sendRuntime: (message, sender) => new Promise((resolve) => runtime.onMessage.emit(message, sender, resolve)),
     send: (action, sender = popup, payload = {}) => new Promise((resolve) => {
       runtime.onMessage.emit({ type: "LOCAL_STT_SERVER", action, ...payload }, sender, resolve);
     })
   };
 }
+
+test("Realtime Translate starts only from the popup and requires an OpenAI API key before capturing", async () => {
+  const missing = workerHarness({ sttProvider: "realtimeTranslate", openAiKey: "" });
+  const manual = await missing.capture();
+  assert.equal(manual.ok, false);
+  assert.match(manual.error, /OpenAI API 키/);
+  assert.deepEqual(missing.events, []);
+  assert.deepEqual(missing.commands, []);
+
+  const automatic = workerHarness({ sttProvider: "realtimeTranslate" });
+  const content = { id: extensionId, url: "https://chzzk.naver.com/video/123456", tab: { id: 7 } };
+  assert.equal((await automatic.capture(content)).ok, false);
+  assert.deepEqual(automatic.events, []);
+});
+
+test("Realtime Translate sends an ephemeral credential to the offscreen capture and relays only current captions", async () => {
+  const worker = workerHarness({ sttProvider: "realtimeTranslate" });
+  assert.equal((await worker.capture()).mode, "realtime");
+  assert.equal((await worker.capture()).mode, "realtime");
+  assert.deepEqual(worker.events, ["/v1/realtime/translations/client_secrets", "stream ID", "capture"]);
+  assert.deepEqual(worker.realtimeRequests, [{
+    target: "https://api.openai.com/v1/realtime/translations/client_secrets",
+    authorization: "Bearer test-key",
+    body: { session: { model: "gpt-realtime-translate", audio: { output: { language: "ko" } } } }
+  }]);
+  assert.equal(worker.transports[0].realtimeTranslation.clientSecret, "test-ephemeral-secret");
+  assert.doesNotMatch(JSON.stringify(worker.transports), /test-key/);
+  assert.deepEqual(worker.commands, []);
+
+  const offscreenSender = { id: extensionId, url: `chrome-extension://${extensionId}/offscreen.html` };
+  const caption = {
+    type: "REALTIME_TRANSLATION_TEXT", tabId: 7, videoId: "chzzk:video:123456", translationConfigRevision: 1, text: "안녕하세요."
+  };
+  await worker.sendRuntime(caption, popup);
+  await worker.sendRuntime({ ...caption, translationConfigRevision: 0 }, offscreenSender);
+  const results = () => worker.tabMessages.filter(({ type }) => type === "TRANSLATION_READY");
+  assert.equal(results().length, 0);
+  await worker.sendRuntime(caption, offscreenSender);
+  assert.equal(results().length, 1);
+  assert.equal(results()[0].translatedText, "안녕하세요.");
+  assert.equal(results()[0].provider, "GPT-Realtime-Translate");
+  assert.equal((await worker.stopCapture()).ok, true);
+  await worker.sendRuntime(caption, offscreenSender);
+  assert.equal(results().length, 1);
+});
+
+test("an explicit popup start can switch a captured tab to Realtime Translate without acquiring its audio twice", async () => {
+  const worker = workerHarness({ initiallyListening: true });
+  assert.equal((await worker.capture()).mode, "stream");
+  worker.updateSettings({ sttProvider: "realtimeTranslate" });
+  assert.equal((await worker.capture()).mode, "realtime");
+  assert.equal(worker.events.filter((event) => event === "stream ID").length, 1);
+  assert.equal(worker.transports.at(-1).realtimeTranslation.translationConfigRevision, 2);
+
+  worker.updateSettings({ targetLanguage: "ja" });
+  const content = { id: extensionId, url: "https://chzzk.naver.com/video/123456", tab: { id: 7 } };
+  const changed = await worker.sendRuntime({ type: "RECONFIGURE_AUDIO_CAPTURE", videoId: "chzzk:video:123456" }, content);
+  assert.equal(changed.ok, false);
+  assert.match(changed.error, /팝업에서 음성 시작/);
+  assert.equal(worker.realtimeRequests.length, 1);
+  assert.equal(worker.events.at(-1), "capture stopped");
+});
 
 test("one popup request starts the selected native model before it captures the tab", async () => {
   for (const model of ["qwen3-asr-1.7b", "base"]) {

@@ -1,12 +1,14 @@
 import { loadSettings, loadSettingsSnapshot, patchSettings, toContentSettings } from "../shared/storage";
 import type { CaptionSegment, PageCaptionSnapshot, PageCaptionTrack, TranslatorSettings } from "../shared/types";
-import type { AudioCaptureStartResponse, AudioCaptureStopResponse, CaptionTranslationEntry, MessageResponse, RuntimeMessage } from "../shared/messages";
+import type { AudioCaptureStartResponse, AudioCaptureStopResponse, CaptionTranslationEntry, MessageResponse, RealtimeTranslationCapture, RuntimeMessage } from "../shared/messages";
 import { BLOCKED_HALLUCINATION_ERROR, getErrorMessage } from "../shared/messages";
 import { needsLocalSttStart, usesNativeSttEndpoint } from "../shared/localStt";
 import { TRANSLATION_PROMPT_VERSION } from "../shared/translationVersion";
 import { getVideoPage, isChzzkVideoId, VIDEO_SITE_MATCHES } from "../shared/videoSites";
 import { assertTranscriptionReady, assertTranslationReady, isLocalBaseUrl, PRESERVED_ENGLISH_LYRIC_HOOKS, reviewLocalAudioTranslation, transcribeAudio, translateSegment, translateSegments } from "./providers";
 import { getLocalSttServerState, startLocalSttServer, stopLocalSttServer } from "./nativeStt";
+import { createRealtimeTranslationSecret } from "./realtimeTranslation";
+import { watchCapturedTabFullscreen } from "./capturedTabFullscreen";
 import {
   createCaptionCacheContext,
   getCachedCaptionTranslations,
@@ -66,7 +68,7 @@ let activeAudioTabId: number | undefined;
 let activeAudioVideoId: string | undefined;
 let lastBroadcastSettingsRevision = -1;
 let startingAudioCapture:
-  | { tabId: number; videoId?: string; allowLocalSttStart: boolean; promise: Promise<AudioCaptureStartResponse> }
+  | { tabId: number; videoId?: string; fromPopup: boolean; promise: Promise<AudioCaptureStartResponse> }
   | undefined;
 let audioLifecycleQueue: Promise<void> = Promise.resolve();
 const translationCache = new Map<string, string>();
@@ -358,6 +360,7 @@ type OffscreenAudioState = {
   activeVideoId?: string;
   recording?: boolean;
   mode?: string;
+  realtimeTranslationRevision?: number;
 };
 type ChromeTabLookup = {
   get?: (tabId: number, callback: (tab: { url?: string }) => void) => void;
@@ -885,7 +888,7 @@ async function ensureOffscreenDocument(): Promise<void> {
   if (!creatingOffscreen) {
     creatingOffscreen = chrome.offscreen.createDocument({
       url: OFFSCREEN_DOCUMENT_PATH,
-      reasons: ["USER_MEDIA"],
+      reasons: ["USER_MEDIA", "WEB_RTC"],
       justification: "Capture YouTube tab audio for speech-to-text when captions are unavailable."
     });
   }
@@ -2172,11 +2175,29 @@ function audioTransportConfig(settings: TranslatorSettings): {
   };
 }
 
+async function prepareAudioTransport(
+  settings: TranslatorSettings,
+  translationConfigRevision: number
+): Promise<ReturnType<typeof audioTransportConfig> & { realtimeTranslation?: RealtimeTranslationCapture }> {
+  const transport = audioTransportConfig(settings);
+  if (settings.sttProvider === "realtimeTranslate") {
+    const clientSecret = await createRealtimeTranslationSecret(settings);
+    if ((await loadSettingsSnapshot()).translationConfigRevision !== translationConfigRevision) {
+      throw new Error("실시간 번역 설정이 바뀌었습니다. 팝업에서 다시 시작하세요.");
+    }
+    return { ...transport, realtimeTranslation: { clientSecret, translationConfigRevision } };
+  }
+  await assertTranscriptionReady(settings);
+  assertTranslationReady(settings);
+  return transport;
+}
+
 async function reconfigureAudioCaptureInternal(
   tabId: number,
   videoId: string,
   expectedVideoId?: string,
-  startIfMissing = false
+  startIfMissing = false,
+  fromPopup = false
 ): Promise<MessageResponse<{ tabId: number; mode?: string }>> {
   const currentVideoId = getVideoPage(await getTabUrl(tabId))?.videoId;
   if (!currentVideoId) {
@@ -2203,12 +2224,19 @@ async function reconfigureAudioCaptureInternal(
     return { ok: false, error: "영상 사이트가 바뀌었습니다. 팝업에서 음성 자막을 다시 시작하세요." };
   }
 
-  const settings = await loadSettings();
+  const { settings, translationConfigRevision } = await loadSettingsSnapshot();
+  if (!fromPopup && (state.mode === "realtime" || settings.sttProvider === "realtimeTranslate")) {
+    await stopAudioCaptureInternal(tabId, state.activeVideoId);
+    return { ok: false, error: "팝업에서 음성 시작을 눌러 실시간 번역을 다시 시작하세요." };
+  }
+  let transport: Awaited<ReturnType<typeof prepareAudioTransport>>;
   try {
-    await assertTranscriptionReady(settings);
-    assertTranslationReady(settings);
+    transport = await prepareAudioTransport(settings, translationConfigRevision);
   } catch (error) {
     return { ok: false, error: getErrorMessage(error) };
+  }
+  if (transport.realtimeTranslation && getVideoPage(await getTabUrl(tabId))?.videoId !== videoId) {
+    return { ok: false, error: "영상이 바뀌었습니다. 현재 재생 탭에서 다시 시작하세요." };
   }
 
   const response = await chrome.runtime.sendMessage<MessageResponse<{ mode?: string }>>({
@@ -2217,7 +2245,7 @@ async function reconfigureAudioCaptureInternal(
     tabId,
     videoId,
     expectedVideoId,
-    ...audioTransportConfig(settings)
+    ...transport
   });
   if (!response?.ok) {
     return { ok: false, error: response?.error ?? "오디오 캡처 설정을 갱신하지 못했습니다." };
@@ -2226,13 +2254,15 @@ async function reconfigureAudioCaptureInternal(
   activeAudioTabId = tabId;
   activeAudioVideoId = videoId;
   clearAudioQueue(tabId);
-  void prepareLyricsAssist(tabId, videoId, settings);
-  void correctionSession(tabId, videoId);
+  if (!transport.realtimeTranslation) {
+    void prepareLyricsAssist(tabId, videoId, settings);
+    void correctionSession(tabId, videoId);
+  }
   await notifyTab(tabId, {
     type: "AUDIO_CAPTURE_STATUS",
     state: "recording",
     videoId,
-    statusText: "음성 캡처 유지 · STT 설정 갱신됨"
+    statusText: transport.realtimeTranslation ? "GPT-Realtime-Translate 연결됨" : "음성 캡처 유지 · STT 설정 갱신됨"
   });
   return { ok: true, tabId, mode: response.mode };
 }
@@ -2259,7 +2289,7 @@ async function startAudioCaptureInternal(
   requestedTabId?: number,
   requestedVideoId?: string,
   canRequestTabCapturePermission = false,
-  allowLocalSttStart = false
+  fromPopup = false
 ): Promise<AudioCaptureStartResponse> {
   const tabId = requestedTabId ?? senderTabId;
   if (!tabId) {
@@ -2280,6 +2310,7 @@ async function startAudioCaptureInternal(
       error: "음성 캡처 권한이 없습니다. 재생 탭에서 확장 팝업의 음성 시작을 눌러 권한을 허용하세요."
     };
   }
+  watchCapturedTabFullscreen();
 
   const recentFailure = getAudioFailureCooldown(tabId, videoId);
   if (recentFailure) {
@@ -2287,10 +2318,14 @@ async function startAudioCaptureInternal(
     return { ok: false, error: `최근 API/STT 오류 때문에 ${seconds}초 후 다시 시도하세요: ${recentFailure.error}` };
   }
 
-  let settings = await loadSettings();
+  let { settings, translationConfigRevision } = await loadSettingsSnapshot();
+  const realtime = settings.sttProvider === "realtimeTranslate";
+  if (realtime && (!fromPopup || !settings.enabled || settings.inputMode === "captions")) {
+    return { ok: false, error: "GPT-Realtime-Translate는 영상 팝업의 음성 시작으로 연결하세요." };
+  }
   let startedLocalStt = false;
   try {
-    if (allowLocalSttStart && await needsLocalSttStart(settings)) {
+    if (fromPopup && await needsLocalSttStart(settings)) {
       assertTranslationReady(settings);
       if (!(await chrome.permissions.contains({ permissions: ["nativeMessaging"] }))) {
         return {
@@ -2301,8 +2336,8 @@ async function startAudioCaptureInternal(
       }
       await startLocalSttServer(settings);
       startedLocalStt = true;
-      settings = await loadSettings();
-      if (!settings.enabled || settings.inputMode === "captions") {
+      ({ settings, translationConfigRevision } = await loadSettingsSnapshot());
+      if (!settings.enabled || settings.inputMode === "captions" || settings.sttProvider === "realtimeTranslate") {
         return { ok: false, error: "음성 자막 설정이 바뀌었습니다. 현재 설정을 확인해 주세요." };
       }
       if (getVideoPage(await getTabUrl(tabId))?.videoId !== videoId) {
@@ -2313,15 +2348,18 @@ async function startAudioCaptureInternal(
     return { ok: false, error: getErrorMessage(error) };
   }
 
+  const reconfigureExisting = (state: OffscreenAudioState): boolean =>
+    startedLocalStt || (state.mode === "realtime") !== realtime ||
+    (realtime && state.realtimeTranslationRevision !== translationConfigRevision);
   let liveTabIds = await liveCapturedTabIds();
   if (liveTabIds.includes(tabId) && (await ownsLiveAudioCapture(tabId))) {
     const state = await getOffscreenAudioState();
     if (state?.activeVideoId === videoId) {
-      if (startedLocalStt) return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId);
+      if (reconfigureExisting(state)) return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId, false, fromPopup);
       return reuseAudioCapture(tabId, videoId, state);
     }
     if (state?.activeVideoId && isChzzkVideoId(state.activeVideoId) === isChzzkVideoId(videoId)) {
-      return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId);
+      return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId, false, fromPopup);
     }
     await stopAudioCaptureInternal(tabId);
     liveTabIds = await liveCapturedTabIds();
@@ -2333,15 +2371,14 @@ async function startAudioCaptureInternal(
     clearAudioQueue(tabId);
   }
 
-  if (activeAudioTabId && activeAudioTabId !== tabId) {
-    await stopAudioCaptureInternal(activeAudioTabId);
-  }
-
+  let transport: Awaited<ReturnType<typeof prepareAudioTransport>>;
   try {
-    await assertTranscriptionReady(settings);
-    assertTranslationReady(settings);
+    transport = await prepareAudioTransport(settings, translationConfigRevision);
   } catch (error) {
     return { ok: false, error: getErrorMessage(error) };
+  }
+  if (activeAudioTabId && activeAudioTabId !== tabId) {
+    await stopAudioCaptureInternal(activeAudioTabId);
   }
 
   await ensureOffscreenDocument();
@@ -2359,10 +2396,11 @@ async function startAudioCaptureInternal(
       if (capturedTabs.some((info) => info.tabId === tabId && isLiveCapture(info)) && (await ownsLiveAudioCapture(tabId))) {
         const state = await getOffscreenAudioState();
         if (state?.activeVideoId === videoId) {
+          if (reconfigureExisting(state)) return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId, false, fromPopup);
           return reuseAudioCapture(tabId, videoId, state);
         }
         if (state?.activeVideoId && isChzzkVideoId(state.activeVideoId) === isChzzkVideoId(videoId)) {
-          return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId);
+          return reconfigureAudioCaptureInternal(tabId, videoId, state.activeVideoId, false, fromPopup);
         }
       }
       return {
@@ -2376,8 +2414,10 @@ async function startAudioCaptureInternal(
 
   activeAudioTabId = tabId;
   activeAudioVideoId = videoId;
-  void prepareLyricsAssist(tabId, videoId, settings);
-  void correctionSession(tabId, videoId);
+  if (!transport.realtimeTranslation) {
+    void prepareLyricsAssist(tabId, videoId, settings);
+    void correctionSession(tabId, videoId);
+  }
   let offscreenResponse: MessageResponse | undefined;
   try {
     offscreenResponse = await chrome.runtime.sendMessage<MessageResponse>({
@@ -2386,7 +2426,7 @@ async function startAudioCaptureInternal(
       tabId,
       videoId,
       streamId,
-      ...audioTransportConfig(settings)
+      ...transport
     });
   } catch (error) {
     activeAudioTabId = undefined;
@@ -2425,7 +2465,7 @@ async function startAudioCapture(
   requestedTabId?: number,
   requestedVideoId?: string,
   canRequestTabCapturePermission = false,
-  allowLocalSttStart = false
+  fromPopup = false
 ): Promise<AudioCaptureStartResponse> {
   const tabId = requestedTabId ?? senderTabId;
   if (!tabId) {
@@ -2434,14 +2474,14 @@ async function startAudioCapture(
   const videoId = requestedVideoId ?? getVideoPage(await getTabUrl(tabId))?.videoId;
 
   if (startingAudioCapture?.tabId === tabId && startingAudioCapture.videoId === videoId &&
-      (!allowLocalSttStart || startingAudioCapture.allowLocalSttStart)) {
+      (!fromPopup || startingAudioCapture.fromPopup)) {
     return startingAudioCapture.promise;
   }
 
   const promise = enqueueAudioLifecycle(() =>
-    startAudioCaptureInternal(undefined, tabId, videoId, canRequestTabCapturePermission, allowLocalSttStart)
+    startAudioCaptureInternal(undefined, tabId, videoId, canRequestTabCapturePermission, fromPopup)
   );
-  startingAudioCapture = { tabId, videoId, allowLocalSttStart, promise };
+  startingAudioCapture = { tabId, videoId, fromPopup, promise };
   try {
     return await promise;
   } finally {
@@ -2624,6 +2664,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
+watchCapturedTabFullscreen();
 void initializeActionAvailability();
 chrome.tabs.onRemoved.addListener((tabId) => {
   captionRequestControllers.get(tabId)?.abort();
@@ -2731,7 +2772,7 @@ async function processAudioChunk(message: Extract<RuntimeMessage, { type: "AUDIO
   const controller = audioRequestController(message.tabId);
   const { settings, translationConfigRevision } = await loadSettingsSnapshot();
   lastTranslationConfigRevision ??= translationConfigRevision;
-  if (!settings.enabled || message.tabId !== activeAudioTabId || message.videoId !== activeAudioVideoId) {
+  if (!settings.enabled || settings.sttProvider === "realtimeTranslate" || message.tabId !== activeAudioTabId || message.videoId !== activeAudioVideoId) {
     return;
   }
 
@@ -2842,7 +2883,7 @@ async function processStreamTranscript(message: Extract<RuntimeMessage, { type: 
   const { signal } = audioRequestController(message.tabId);
   const { settings, translationConfigRevision } = await loadSettingsSnapshot();
   lastTranslationConfigRevision ??= translationConfigRevision;
-  if (!settings.enabled || signal.aborted || !isActiveAudioSession(message.tabId, message.videoId)) {
+  if (!settings.enabled || settings.sttProvider === "realtimeTranslate" || signal.aborted || !isActiveAudioSession(message.tabId, message.videoId)) {
     return;
   }
   const sanitizedText = sanitizeAudioTranscript(
@@ -3227,6 +3268,39 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
 
       if (message.type === "STREAM_STT_TRANSCRIPT") {
         await processStreamTranscript(message);
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (message.type === "REALTIME_TRANSLATION_TEXT") {
+        if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)) {
+          sendResponse({ ok: true });
+          return;
+        }
+        const { settings, translationConfigRevision } = await loadSettingsSnapshot();
+        const text = typeof message.text === "string" ? message.text.slice(-160).trim() : "";
+        if (!text || !settings.enabled || settings.inputMode === "captions" || settings.sttProvider !== "realtimeTranslate" ||
+            message.translationConfigRevision !== translationConfigRevision) {
+          sendResponse({ ok: true });
+          return;
+        }
+        if (!activeAudioTabId) {
+          const state = await getOffscreenAudioState();
+          if (state?.recording && state.mode === "realtime" && state.realtimeTranslationRevision === translationConfigRevision &&
+              state.activeTabId === message.tabId && state.activeVideoId === message.videoId &&
+              getVideoPage(await getTabUrl(message.tabId))?.videoId === message.videoId && !activeAudioTabId) {
+            activeAudioTabId = message.tabId;
+            activeAudioVideoId = message.videoId;
+          }
+        }
+        if (isActiveAudioSession(message.tabId, message.videoId)) {
+          const now = Date.now();
+          await notifyTab(message.tabId, {
+            type: "TRANSLATION_READY", videoId: message.videoId, translationConfigRevision,
+            segment: { id: `realtime-${now}`, source: "audioStt", text: "", startMs: now, endMs: now + 2200 },
+            translatedText: text, provider: "GPT-Realtime-Translate"
+          });
+        }
         sendResponse({ ok: true });
         return;
       }

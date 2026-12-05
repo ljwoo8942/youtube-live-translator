@@ -481,7 +481,9 @@ function runProviderAction(action: () => Promise<void>, urls: string[], streamin
 function runSettingsAction(action: () => Promise<void>): void {
   const next = collectSettings();
   const urls = [next[next.translationProvider].baseUrl];
-  urls.push(next.sttProvider === "openai" ? next.apiStt.baseUrl : next[next.sttProvider].baseUrl);
+  if (next.sttProvider !== "realtimeTranslate") {
+    urls.push(next.sttProvider === "openai" ? next.apiStt.baseUrl : next[next.sttProvider].baseUrl);
+  }
   if (next.sttProvider === "lmStudio") urls.push(next.whisper.baseUrl);
   const streamingUrl = next.sttProvider === "whisper" && next.streamingSttEnabled
     ? next.streamingSttEndpoint
@@ -490,6 +492,10 @@ function runSettingsAction(action: () => Promise<void>): void {
 }
 
 function runPipelineTest(next = collectSettings()): void {
+  if (next.inputMode !== "captions" && next.sttProvider === "realtimeTranslate") {
+    setStatus("GPT-Realtime-Translate는 OpenAI API 키를 저장한 뒤 영상 팝업의 음성 시작으로 확인하세요.");
+    return;
+  }
   const urls = [next[next.translationProvider].baseUrl];
   if (next.inputMode !== "captions") {
     if (next.sttProvider === "lmStudio") {
@@ -663,8 +669,9 @@ function render(): void {
                 <option value="lmStudio">LM Studio STT 먼저 시도</option>
                 <option value="whisper">로컬 STT (Whisper / Qwen)</option>
                 <option value="openai">OpenAI-compatible</option>
+                <option value="realtimeTranslate">GPT-Realtime-Translate</option>
               </select>
-              <span class="hint">자막 없는 영상은 STT도 필요합니다. API 키로 음성 인식까지 쓰려면 OpenAI-compatible을 선택하세요.</span>
+              <span class="hint">GPT-Realtime-Translate는 음성 시작을 누르면 탭 음성을 OpenAI로 보내 번역 자막을 받습니다. API STT 또는 AI API의 공식 OpenAI 키와 목표 언어 코드를 사용합니다.</span>
             </label>
             <label>
               자막 지연 보정(ms)

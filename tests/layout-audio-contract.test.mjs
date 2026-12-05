@@ -201,7 +201,7 @@ test("audio setting changes reconfigure STT without reacquiring the tab stream",
   assert.doesNotMatch(reconfigureCapture, /getTracks\(\)|track\.stop\(\)|getUserMedia\(/);
   assert.match(
     offscreen,
-    /else if \(message\.type === "RECONFIGURE_AUDIO_CAPTURE"[\s\S]*?relayStatus\(\s*"recording"/
+    /else if \(message\.type === "RECONFIGURE_AUDIO_CAPTURE"[\s\S]*?relayStatus\(\s*message\.realtimeTranslation \? "error" : "recording"/
   );
   assert.doesNotMatch(content, /scheduleAudioTransitionAfterFullscreen/);
 });
@@ -352,7 +352,7 @@ test("SPA video changes preserve the tab stream and rebind only the STT session"
   assert.match(session, /if \(audioCaptureRequested\) \{[\s\S]*?reconfigureAudioFallback\(previousVideoId\)/);
   assert.match(session, /else \{\s*void stopAudioFallback\(false, previousVideoId\);/);
   assert.doesNotMatch(session, /startAudioFallbackIfNeeded/);
-  assert.match(background, /reconfigureAudioCaptureInternal\(tabId, videoId, state\.activeVideoId\)/);
+  assert.match(background, /reconfigureAudioCaptureInternal\(tabId, videoId, state\.activeVideoId, false, fromPopup\)/);
 });
 
 test("audio callbacks are isolated to the current video session", () => {
@@ -618,7 +618,7 @@ test("same-video startup reuses the live STT socket without reconfiguration", ()
   assert.match(background, /async function reuseAudioCapture\(/);
   assert.match(
     background,
-    /if \(state\?\.activeVideoId === videoId\) \{\s*return reuseAudioCapture\(tabId, videoId, state\);/
+    /if \(state\?\.activeVideoId === videoId\) \{\s*if \(reconfigureExisting\(state\)\) return reconfigureAudioCaptureInternal[^\n]*\n\s*return reuseAudioCapture\(tabId, videoId, state\);/
   );
   assert.match(background, /statusText: "기존 음성 캡처와 STT 연결 유지"/);
   const reuseStart = background.indexOf("async function reuseAudioCapture");

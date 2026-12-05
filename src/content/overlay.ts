@@ -15,6 +15,7 @@ export class TranslatorOverlay {
   private controlStatusLine: HTMLSpanElement | undefined;
   private player: HTMLElement | undefined;
   private hasTranslation = false;
+  private realtimeCaptionTimer: number | undefined;
   private controlsBound = false;
   private controlAction: ((action: string) => void) | undefined;
   private readonly handleControlPointerEvent = (event: Event): void => {
@@ -362,12 +363,16 @@ export class TranslatorOverlay {
     if (!this.host.isConnected || !this.player?.isConnected) {
       return false;
     }
+    const holdMs = provider === "GPT-Realtime-Translate" ? segment.endMs - Date.now() : undefined;
+    if (holdMs !== undefined && holdMs <= 0) return false;
+    this.cancelRealtimeCaptionTimer();
     this.setCaptionClearance(segment);
     this.host.dataset.empty = "false";
     this.hasTranslation = true;
     this.translationLine.textContent = translatedText;
     this.sourceLine.textContent = segment.text;
     this.statusLine.textContent = provider === "cache" ? "" : provider;
+    if (holdMs !== undefined) this.realtimeCaptionTimer = window.setTimeout(() => this.clear(), holdMs);
     return true;
   }
 
@@ -395,6 +400,7 @@ export class TranslatorOverlay {
     if (!this.host || !this.translationLine || !this.statusLine) {
       return;
     }
+    this.cancelRealtimeCaptionTimer();
     this.host.dataset.empty = "false";
     this.host.style.setProperty("--ytlt-caption-clearance", "0px");
     this.hasTranslation = false;
@@ -417,6 +423,7 @@ export class TranslatorOverlay {
     if (!this.host.isConnected || !this.player?.isConnected) {
       return false;
     }
+    this.cancelRealtimeCaptionTimer();
     this.setCaptionClearance(segment);
     this.host.dataset.empty = "false";
     this.hasTranslation = false;
@@ -426,7 +433,17 @@ export class TranslatorOverlay {
     return true;
   }
 
+  private cancelRealtimeCaptionTimer(): void {
+    window.clearTimeout(this.realtimeCaptionTimer);
+    this.realtimeCaptionTimer = undefined;
+  }
+
+  clearRealtimeCaption(): void {
+    if (this.realtimeCaptionTimer !== undefined) this.clear();
+  }
+
   clear(): void {
+    this.cancelRealtimeCaptionTimer();
     if (!this.host || !this.translationLine || !this.sourceLine || !this.statusLine) {
       return;
     }
@@ -439,6 +456,7 @@ export class TranslatorOverlay {
   }
 
   destroy(): void {
+    this.cancelRealtimeCaptionTimer();
     const root = this.shadow ?? this.host;
     root?.removeEventListener("pointerdown", this.handleControlPointerEvent, true);
     root?.removeEventListener("pointerup", this.handleControlPointerEvent, true);

@@ -50,10 +50,12 @@ declare namespace chrome {
     type StorageArea = {
       get<T = Record<string, unknown>>(keys?: string | string[] | Record<string, unknown> | null): Promise<T>;
       set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
       setAccessLevel(details: { accessLevel: AccessLevel }): Promise<void>;
     };
 
     const local: StorageArea;
+    const session: StorageArea;
 
     const onChanged: {
       addListener(
@@ -85,6 +87,7 @@ declare namespace chrome {
     };
 
     function query(queryInfo: Record<string, unknown>): Promise<Tab[]>;
+    function get(tabId: number): Promise<Tab>;
     function create(createProperties: { url?: string; active?: boolean }): Promise<Tab>;
     function sendMessage<T = unknown>(tabId: number, message: unknown): Promise<T>;
     function reload(tabId: number): Promise<void>;
@@ -102,6 +105,14 @@ declare namespace chrome {
     function enable(tabId?: number): Promise<void>;
     function disable(tabId?: number): Promise<void>;
     function setTitle(details: { tabId?: number; title: string }): Promise<void>;
+  }
+
+  namespace windows {
+    type WindowState = "normal" | "minimized" | "maximized" | "fullscreen" | "locked-fullscreen";
+    type Window = { state?: WindowState };
+
+    function get(windowId: number): Promise<Window>;
+    function update(windowId: number, updateInfo: { state: WindowState }): Promise<Window>;
   }
 
   namespace permissions {
@@ -123,6 +134,9 @@ declare namespace chrome {
 
     function getMediaStreamId(options?: Record<string, unknown>): Promise<string>;
     function getCapturedTabs(callback: (result: CaptureInfo[]) => void): void;
+    const onStatusChanged: {
+      addListener(callback: (info: CaptureInfo) => void): void;
+    };
   }
 
   namespace offscreen {

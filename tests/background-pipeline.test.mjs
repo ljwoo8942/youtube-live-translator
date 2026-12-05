@@ -97,6 +97,7 @@ test("legacy STT lyric examples are blocked before translation", () => {
 test("brief player pauses preserve the buffer and sustained pauses reset the current video", async () => {
   const video = { paused: false };
   const sent = [];
+  let clearedCaptions = 0;
   const timers = new Map();
   let nextTimer = 0;
   const runTimers = () => {
@@ -105,11 +106,12 @@ test("brief player pauses preserve the buffer and sustained pauses reset the cur
       callback();
     }
   };
-  const c = functions("src/content/index.ts", ["shouldAcceptAudioSegment", "resetPausedAudioBuffer"], {
-    settings: { enabled: true, inputMode: "audio" },
+  const c = functions("src/content/index.ts", ["shouldAcceptAudioSegment", "resetPausedAudioBuffer", "resetAudioCaptionBuffer"], {
+    settings: { enabled: true, inputMode: "audio", sttProvider: "realtimeTranslate" },
     activeVideoId: "v",
     audioCaptureRequested: true, audioStopRequested: false, audioCaptureSuppressed: false,
-    pausedAudioResetTimer: undefined, PAUSED_AUDIO_RESET_GRACE_MS: 200,
+    pausedAudioResetTimer: undefined, realtimePausedVideoId: "", PAUSED_AUDIO_RESET_GRACE_MS: 200,
+    overlay: { clearRealtimeCaption() { clearedCaptions += 1; } },
     window: {
       setTimeout(callback) { const id = ++nextTimer; timers.set(id, callback); return id; },
       clearTimeout(id) { timers.delete(id); }
@@ -125,6 +127,8 @@ test("brief player pauses preserve the buffer and sustained pauses reset the cur
   video.paused = false;
   runTimers();
   assert.equal(sent.length, 0);
+  assert.equal(clearedCaptions, 0);
+  assert.equal(c.realtimePausedVideoId, "");
 
   video.paused = true;
   c.resetPausedAudioBuffer({ target: video });
@@ -134,12 +138,17 @@ test("brief player pauses preserve the buffer and sustained pauses reset the cur
   runTimers();
   await setImmediate();
   assert.deepEqual(sent.map((message) => [message.type, message.videoId]), [["RESET_AUDIO_CAPTURE_BUFFER", "v"]]);
+  assert.equal(clearedCaptions, 1);
+  assert.equal(c.realtimePausedVideoId, "v");
   assert.equal(c.shouldAcceptAudioSegment({ source: "officialCaption" }), true);
   c.resetPausedAudioBuffer({ target: video });
   c.activeVideoId = "next";
   runTimers();
   assert.equal(sent.length, 1);
   video.paused = false;
+  video.seeking = true;
+  assert.equal(c.shouldAcceptAudioSegment(segment("result while seeking")), false);
+  video.seeking = false;
   assert.equal(c.shouldAcceptAudioSegment(segment("after resume")), true);
 });
 

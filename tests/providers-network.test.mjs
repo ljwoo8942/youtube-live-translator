@@ -11,11 +11,35 @@ const resolver = registerHooks({
 });
 const { assertTranscriptionReady, reviewLocalAudioTranslation, transcribeAudio, translateSegment, translateSegments } =
   await import("../src/background/providers.ts");
+const { createRealtimeTranslationSecret } = await import("../src/background/realtimeTranslation.ts");
 resolver.deregister();
 
 const segment = { id: "one", source: "youtubeTimedText", startMs: 0, endMs: 1000, text: "こんにちは" };
 const segments = [segment, { ...segment, id: "two", text: "ありがとう" }];
 const audio = new ArrayBuffer(4);
+
+test("Realtime Translate accepts credentials for the official OpenAI origin only", async (t) => {
+  const settings = structuredClone(DEFAULT_SETTINGS);
+  settings.apiStt = { ...settings.apiStt, baseUrl: "https://another-provider.test/v1", apiKey: "other-key" };
+  settings.openai = { ...settings.openai, baseUrl: "https://api.openai.com.another-provider.test/v1", apiKey: "custom-key" };
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    requests.push({ url, key: init.headers.Authorization, redirect: init.redirect, body: JSON.parse(init.body) });
+    return Response.json({ value: "test-client-secret" });
+  });
+  await assert.rejects(createRealtimeTranslationSecret(settings), /OpenAI API 키/);
+  settings.openai.baseUrl = "https://api.openai.com/v1";
+  settings.targetLanguage = "auto";
+  await assert.rejects(createRealtimeTranslationSecret(settings), /목표 언어/);
+  assert.deepEqual(requests, []);
+
+  settings.targetLanguage = "ja";
+  assert.equal(await createRealtimeTranslationSecret(settings), "test-client-secret");
+  assert.deepEqual(requests, [{
+    url: "https://api.openai.com/v1/realtime/translations/client_secrets", key: "Bearer custom-key", redirect: "error",
+    body: { session: { model: "gpt-realtime-translate", audio: { output: { language: "ja" } } } }
+  }]);
+});
 
 test("local STT HTTP checks and uploads identify extension requests without adding headers to remote STT", async (t) => {
   const requests = [];

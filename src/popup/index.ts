@@ -188,6 +188,8 @@ function sttProviderLabel(provider: SttProvider): string {
       return "API STT";
     case "lmStudio":
       return "LM Studio STT";
+    case "realtimeTranslate":
+      return "GPT-Realtime-Translate";
     default:
       return provider;
   }
@@ -201,6 +203,8 @@ function sttModelLabel(settings: TranslatorSettings): string {
       return `STT ${settings.apiStt.model || "API 모델"}`;
     case "lmStudio":
       return `STT ${settings.lmStudio.sttModel || "LM Studio 모델"}`;
+    case "realtimeTranslate":
+      return "음성 → 번역 자막";
     default:
       return "STT 모델";
   }
@@ -264,6 +268,7 @@ function render(): void {
 
   const isChzzk = currentTabPage.site === "chzzk";
   const isRecommendedFlow = settings.translationProvider === "openai" && settings.sttProvider === "whisper";
+  const isRealtimeAudio = settings.sttProvider === "realtimeTranslate" && settings.inputMode === "audio";
 
   app.innerHTML = `
     <section class="shell">
@@ -312,8 +317,8 @@ function render(): void {
           <span>${escapeHtml(contentModeLabel(settings.contentMode))}</span>
           <span>${escapeHtml(sttProviderLabel(settings.sttProvider))}</span>
           <span>${escapeHtml(sttModelLabel(settings))}</span>
-          <span>${escapeHtml(translationProviderLabel(settings.translationProvider))}</span>
-          <span>${escapeHtml(translationModelLabel(settings))}</span>
+          ${isRealtimeAudio ? "" : `<span>${escapeHtml(translationProviderLabel(settings.translationProvider))}</span>
+          <span>${escapeHtml(translationModelLabel(settings))}</span>`}
           <span>교정 ${correctionCount}곡</span>
         </div>
       </section>
@@ -352,6 +357,7 @@ function render(): void {
             <option value="lmStudio">LM Studio STT 먼저 시도</option>
             <option value="whisper">로컬 STT (Whisper / Qwen)</option>
             <option value="openai">OpenAI-compatible</option>
+            <option value="realtimeTranslate">GPT-Realtime-Translate</option>
           </select>
         </label>
         <label>
@@ -491,7 +497,7 @@ function render(): void {
       if (inputMode) inputMode.value = captureInputMode;
 
       const response = await startPreparedAudioCapture(prepared);
-      const mode = response?.ok && response.mode ? ` (${response.mode})` : "";
+      const mode = response?.ok && response.mode ? ` (${response.mode === "realtime" ? "GPT-Realtime-Translate" : response.mode})` : "";
       setStatus(response?.ok ? `음성 자막을 켜고 시작했습니다${mode}.` : response?.error ?? "음성 인식 시작 응답을 받지 못했습니다.");
       if (response?.ok) {
         closePopupAfterSuccess();

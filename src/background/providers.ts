@@ -1600,6 +1600,9 @@ export async function transcribeAudio(
   signal?: AbortSignal
 ): Promise<string> {
   signal?.throwIfAborted();
+  if (settings.sttProvider === "realtimeTranslate") {
+    throw new Error("GPT-Realtime-Translate는 영상 팝업의 음성 시작으로 연결하세요.");
+  }
   if (settings.sttProvider === "openai") {
     const apiKey = settings.apiStt.apiKey || settings.openai.apiKey;
     if (!apiKey && settings.apiStt.authHeaderMode !== "none") {

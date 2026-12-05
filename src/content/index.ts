@@ -70,6 +70,7 @@ let manualAudioStartPendingUntil = 0;
 let overlayRefreshTimer: number | undefined;
 let officialCaptionDomReadTimer: number | undefined;
 let pausedAudioResetTimer: number | undefined;
+let realtimePausedVideoId = "";
 let captionTrackRefreshTimers: number[] = [];
 let videoSessionCaptionLoadTimers: number[] = [];
 let pendingTimedTextTrackKey = "";
@@ -246,6 +247,7 @@ function beginVideoSession(videoId: string): void {
   const previousVideoId = activeVideoId;
   void cancelPretranslation(videoId);
   activeVideoId = videoId;
+  realtimePausedVideoId = "";
   lyricsAssistStatus = "";
   correctionMatchStatus = "";
   timedTextLoadToken += 1;
@@ -303,6 +305,13 @@ function videoPlaybackEnded(): boolean {
   return findVideoElement()?.ended === true;
 }
 
+function resetAudioCaptionBuffer(videoId: string): void {
+  overlay.clearRealtimeCaption();
+  void chrome.runtime.sendMessage({ type: "RESET_AUDIO_CAPTURE_BUFFER", videoId }).catch((error) => {
+    console.debug("Audio caption buffer reset failed", error);
+  });
+}
+
 function resetPausedAudioBuffer(event: Event): void {
   const video = findVideoElement();
   const videoId = activeVideoId;
@@ -317,9 +326,8 @@ function resetPausedAudioBuffer(event: Event): void {
     if (videoId !== activeVideoId || !audioCaptureRequested || audioStopRequested || !video.paused || video !== findVideoElement()) {
       return;
     }
-    void chrome.runtime.sendMessage({ type: "RESET_AUDIO_CAPTURE_BUFFER", videoId }).catch((error) => {
-      console.debug("Paused audio buffer reset failed", error);
-    });
+    if (settings.sttProvider === "realtimeTranslate") realtimePausedVideoId = videoId;
+    resetAudioCaptionBuffer(videoId);
   }, PAUSED_AUDIO_RESET_GRACE_MS);
 }
 
@@ -328,12 +336,14 @@ function shouldAcceptAudioSegment(segment?: CaptionSegment): boolean {
     return true;
   }
 
+  const video = findVideoElement();
   return Boolean(
     settings.enabled &&
       audioCaptureRequested &&
       !audioStopRequested &&
       !audioCaptureSuppressed &&
-      !findVideoElement()?.paused &&
+      !video?.paused &&
+      (settings.sttProvider !== "realtimeTranslate" || !video?.seeking) &&
       currentWatchVideoId() &&
       settings.inputMode !== "captions" &&
       (settings.inputMode === "audio" || timedTextSegments.length === 0)
@@ -966,6 +976,9 @@ function shouldStartAudioFallback(): boolean {
 }
 
 function audioCaptureSettingsKey(value: ContentSettings): string {
+  if (value.sttProvider === "realtimeTranslate") {
+    return [value.sttProvider, value.inputMode, value.translationConfigRevision].join("|");
+  }
   const usesStreamingWhisper = value.sttProvider === "whisper" && value.streamingSttEnabled;
   return [
     value.inputMode,
@@ -983,6 +996,7 @@ function audioCaptureSettingsKey(value: ContentSettings): string {
 async function startAudioFallbackIfNeeded(): Promise<void> {
   if (
     !settings.enabled ||
+    settings.sttProvider === "realtimeTranslate" ||
     settings.inputMode === "captions" ||
     audioCaptureRequested ||
     audioCaptureSuppressed ||
@@ -1149,6 +1163,7 @@ function applySettingsUpdate(nextSettings: ContentSettings, revision?: number): 
   const shouldReconfigureAudio =
     wasAudioCaptureActive &&
     !shouldStopAudio &&
+    (nextSettings.sttProvider !== "realtimeTranslate" || Date.now() >= manualAudioStartPendingUntil) &&
     audioCaptureSettingsKey(previousSettings) !== audioCaptureSettingsKey(nextSettings);
   const translationBehaviorChanged =
     previousSettings.translationConfigRevision !== nextSettings.translationConfigRevision ||
@@ -1393,16 +1408,27 @@ function installObservers(): void {
     "seeking",
     (event) => {
       if (event.target === findVideoElement()) {
+        overlay.clearRealtimeCaption();
         void runTick();
         refreshOfficialCaptionTrackSoon();
       }
     },
     true
   );
+  document.addEventListener("seeked", (event) => {
+    if (event.target === findVideoElement() && settings.sttProvider === "realtimeTranslate" &&
+        audioCaptureRequested && !audioStopRequested && activeVideoId) {
+      resetAudioCaptionBuffer(activeVideoId);
+    }
+  }, true);
   document.addEventListener(
     "play",
     (event) => {
       if (event.target === findVideoElement()) {
+        const resetRealtime = realtimePausedVideoId && realtimePausedVideoId === activeVideoId &&
+          settings.sttProvider === "realtimeTranslate" && audioCaptureRequested && !audioStopRequested;
+        realtimePausedVideoId = "";
+        if (resetRealtime) resetAudioCaptionBuffer(activeVideoId);
         void runTick();
       }
     },
@@ -1585,6 +1611,10 @@ function installObservers(): void {
         sendResponse({ ok: true });
         return;
       }
+      if (message.state !== "recording") {
+        realtimePausedVideoId = "";
+        overlay.clearRealtimeCaption();
+      }
       if (message.state === "recording") {
         const shouldStopRecording =
           audioStopRequested ||
@@ -1638,6 +1668,8 @@ function installObservers(): void {
       audioStopRequested = true;
       audioCaptureSuppressed = true;
       manualAudioStartPendingUntil = 0;
+      realtimePausedVideoId = "";
+      overlay.clearRealtimeCaption();
       sendResponse({ ok: true, videoId: activeVideoId });
       return;
     }

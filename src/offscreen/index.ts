@@ -1,4 +1,5 @@
-import type { MessageResponse, RuntimeMessage } from "../shared/messages";
+import type { MessageResponse, RealtimeTranslationCapture, RuntimeMessage } from "../shared/messages";
+import { openRealtimeTranslation, type RealtimeTranslationConnection } from "./realtimeTranslation";
 
 let activeStream: MediaStream | undefined;
 let mediaRecorder: MediaRecorder | undefined;
@@ -13,7 +14,8 @@ let activeVideoId: string | undefined;
 let chunkTimer: number | undefined;
 let recorderRevision = 0;
 let activeAudioChunkMs = 8000;
-let activeMode: "stream" | "chunk" | undefined;
+let activeMode: "stream" | "chunk" | "realtime" | undefined;
+let realtimeCapture: { revision: number; connection?: RealtimeTranslationConnection } | undefined;
 let cyclingRecorder = false;
 let stoppingCapture = false;
 let streamSequence = 0;
@@ -29,6 +31,7 @@ type StreamingConfig = {
   sourceLanguage: string;
   contentMode: string;
   speakerTurnDetection: boolean;
+  realtime?: RealtimeTranslationCapture;
 };
 
 function chooseMimeType(): string {
@@ -394,6 +397,32 @@ async function startStreamingStt(source: MediaStreamAudioSourceNode, config: Str
   });
 }
 
+function closeRealtimeCapture(): void {
+  const session = realtimeCapture;
+  realtimeCapture = undefined;
+  session?.connection?.close();
+}
+
+async function startRealtimeCapture(config: RealtimeTranslationCapture, tabId: number, videoId: string): Promise<void> {
+  if (!activeStream) throw new Error("실시간 번역에 사용할 탭 오디오를 찾지 못했습니다.");
+  const session: NonNullable<typeof realtimeCapture> = { revision: config.translationConfigRevision };
+  realtimeCapture = session;
+  session.connection = await openRealtimeTranslation(activeStream, config.clientSecret, (text) => {
+    if (realtimeCapture !== session || activeMode !== "realtime") return;
+    void chrome.runtime.sendMessage({
+      type: "REALTIME_TRANSLATION_TEXT", tabId, videoId, translationConfigRevision: session.revision, text
+    } satisfies RuntimeMessage).catch(() => undefined);
+  }, (error) => {
+    void enqueueCaptureLifecycle(async () => {
+      if (realtimeCapture !== session) return;
+      await stopCaptureIfSession(tabId, videoId);
+      await relayStatus("error", error, tabId, undefined, videoId);
+    }).catch(() => undefined);
+  });
+  activeMode = "realtime";
+  await relayStatus("recording", undefined, tabId, "GPT-Realtime-Translate 연결됨", videoId);
+}
+
 async function stopCapture(): Promise<{ tabId?: number; videoId?: string }> {
   const stoppedTabId = activeTabId;
   const stoppedVideoId = activeVideoId;
@@ -401,6 +430,7 @@ async function stopCapture(): Promise<{ tabId?: number; videoId?: string }> {
   try {
     clearChunkTimer();
     cyclingRecorder = false;
+    closeRealtimeCapture();
     teardownStreamingNodes();
     discardActiveRecorder();
     audioSource?.disconnect();
@@ -456,6 +486,7 @@ async function reconfigureCapture(
   stoppingCapture = true;
   try {
     discardActiveRecorder();
+    closeRealtimeCapture();
     teardownStreamingNodes();
     audioSource.disconnect();
     audioSource.connect(audioContext.destination);
@@ -463,6 +494,15 @@ async function reconfigureCapture(
     activeAudioChunkMs = Math.max(1000, audioChunkMs);
     streamSequence = 0;
 
+    if (streamingConfig.realtime) {
+      try {
+        await startRealtimeCapture(streamingConfig.realtime, tabId, videoId);
+      } catch (error) {
+        await stopCaptureIfSession(tabId, videoId);
+        throw error;
+      }
+      return;
+    }
     if (useStreaming && (await startStreamingStt(audioSource, streamingConfig))) {
       return;
     }
@@ -482,6 +522,10 @@ async function reconfigureCapture(
 
 function resetCaptureBuffer(tabId: number, videoId: string): void {
   if (!activeStream || activeTabId !== tabId || activeVideoId !== videoId) {
+    return;
+  }
+  if (activeMode === "realtime") {
+    realtimeCapture?.connection?.resetTranscript();
     return;
   }
   if (activeMode === "stream" && sttSocket?.readyState === WebSocket.OPEN) {
@@ -529,6 +573,10 @@ async function startCapture(
     audioSource = audioContext.createMediaStreamSource(activeStream);
     audioSource.connect(audioContext.destination);
 
+    if (streamingConfig.realtime) {
+      await startRealtimeCapture(streamingConfig.realtime, tabId, videoId);
+      return;
+    }
     if (useStreaming && (await startStreamingStt(audioSource, streamingConfig))) {
       return;
     }
@@ -565,7 +613,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             model: message.streamingSttModel ?? "",
             sourceLanguage: message.sourceLanguage ?? "auto",
             contentMode: message.contentMode ?? "auto",
-            speakerTurnDetection: Boolean(message.speakerTurnDetection)
+            speakerTurnDetection: Boolean(message.speakerTurnDetection),
+            realtime: message.realtimeTranslation
           })
         );
         sendResponse({ ok: true });
@@ -585,7 +634,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
               model: message.streamingSttModel ?? "",
               sourceLanguage: message.sourceLanguage ?? "auto",
               contentMode: message.contentMode ?? "auto",
-              speakerTurnDetection: Boolean(message.speakerTurnDetection)
+              speakerTurnDetection: Boolean(message.speakerTurnDetection),
+              realtime: message.realtimeTranslation
             }
           )
         );
@@ -623,7 +673,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           activeTabId,
           activeVideoId,
           recording: Boolean(activeStream && activeTabId),
-          mode: activeMode
+          mode: activeMode,
+          realtimeTranslationRevision: realtimeCapture?.revision
         });
         return;
       }
@@ -633,8 +684,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
         await relayStatus("error", messageText, message.tabId, undefined, message.videoId);
       } else if (message.type === "RECONFIGURE_AUDIO_CAPTURE" && message.tabId && message.videoId) {
         await relayStatus(
-          "recording",
-          undefined,
+          message.realtimeTranslation ? "error" : "recording",
+          message.realtimeTranslation ? messageText : undefined,
           message.tabId,
           `STT 설정 갱신 실패: ${messageText}`,
           message.videoId

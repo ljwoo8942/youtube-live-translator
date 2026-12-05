@@ -109,6 +109,7 @@ function translationConfigSignature(settings: TranslatorSettings): string {
     contentMode: settings.contentMode,
     lyricsAssistEnabled: settings.lyricsAssistEnabled,
     provider: settings.translationProvider,
+    realtimeTranslation: settings.sttProvider === "realtimeTranslate" ? settings.apiStt.baseUrl : undefined,
     openai: settings.openai,
     apiSttApiKey: settings.apiStt.apiKey,
     ollama: settings.ollama,
