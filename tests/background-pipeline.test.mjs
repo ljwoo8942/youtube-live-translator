@@ -152,6 +152,50 @@ test("brief player pauses preserve the buffer and sustained pauses reset the cur
   assert.equal(c.shouldAcceptAudioSegment(segment("after resume")), true);
 });
 
+test("audio stop clears the current caption synchronously and discards late audio updates", () => {
+  let receive;
+  let visibleText = "음성 자막";
+  const content = functions("src/content/index.ts", ["installObservers", "shouldAcceptAudioSegment", "showAudioTranslation"], {
+    settings: { enabled: true, inputMode: "audio", translationConfigRevision: 1 },
+    activeVideoId: "v", audioCaptureRequested: true, audioStopRequested: false,
+    audioCaptureSuppressed: false, manualAudioStartPendingUntil: 0, realtimePausedVideoId: "",
+    findVideoElement: () => ({ paused: false }), currentWatchVideoId: () => "v",
+    overlay: {
+      clearRealtimeCaption() {},
+      clearAudioCaption() { visibleText = ""; },
+      reconcilePlacement() {},
+      showTranslation(_segment, text) { visibleText = text; },
+      showError(text) { visibleText = text; }
+    },
+    isBlockedTranslationError: () => false,
+    document: { addEventListener() {} }, window: { addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    resetPausedAudioBuffer() {}, resyncVideoSessionAfterNavigation() {}, handleFullscreenChange() {},
+    chrome: {
+      storage: { onChanged: { addListener() {} } },
+      runtime: { onMessage: { addListener(listener) { receive = listener; } } }
+    }
+  });
+  content.installObservers();
+  const dispatch = (message) => {
+    let response;
+    receive(message, {}, (value) => { response = value; });
+    return response;
+  };
+
+  assert.equal(dispatch({ type: "PREPARE_AUDIO_STOP", videoId: "previous" }).ok, false);
+  assert.equal(visibleText, "음성 자막");
+  assert.equal(content.audioStopRequested, false);
+  assert.equal(dispatch({ type: "PREPARE_AUDIO_STOP", videoId: "v" }).ok, true);
+  assert.equal(visibleText, "");
+  assert.equal(content.audioCaptureSuppressed, true);
+
+  dispatch({ type: "TRANSLATION_READY", videoId: "v", translationConfigRevision: 1,
+    segment: segment("late"), translatedText: "뒤늦은 자막", provider: "Ollama" });
+  dispatch({ type: "TRANSLATION_ERROR", videoId: "v", translationConfigRevision: 1, error: "뒤늦은 STT 오류" });
+  assert.equal(visibleText, "");
+});
+
 test("tab capture stays active near the end of a video and stops when playback has ended", async () => {
   let video = null;
   let stops = 0;

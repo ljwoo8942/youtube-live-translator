@@ -157,3 +157,27 @@ test("clearing realtime captions leaves newer official subtitles visible", (t) =
   app.advance(2200);
   assert.equal(translationLine.textContent, "공식 자막");
 });
+
+test("stopping audio clears generated subtitles and progress without hiding an official subtitle", (t) => {
+  const app = browser(t);
+  const { overlay, translationLine } = attachedOverlay(app.TranslatorOverlay);
+  const segment = { source: "audioStt", text: "원문", endMs: Date.now() + 2200 };
+
+  overlay.showTranslation(segment, "음성 자막", "LM Studio", {});
+  overlay.clearAudioCaption();
+  assert.equal(translationLine.textContent, "");
+  overlay.showStatus("음성 인식 중", {}, "audioStt");
+  overlay.clearAudioCaption();
+  assert.equal(translationLine.textContent, "");
+  overlay.showError("STT 오류", {}, "audioStt");
+  overlay.clearAudioCaption();
+  assert.equal(translationLine.textContent, "");
+
+  overlay.showTranslation(segment, "실시간 자막", "GPT-Realtime-Translate", {});
+  overlay.clearAudioCaption();
+  assert.equal(translationLine.textContent, "");
+  overlay.showTranslation({ ...segment, source: "youtubeTimedText" }, "공식 자막", "cache", {});
+  overlay.clearAudioCaption();
+  app.advance(2200);
+  assert.equal(translationLine.textContent, "공식 자막");
+});

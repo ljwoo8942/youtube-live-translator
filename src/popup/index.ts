@@ -517,9 +517,10 @@ function render(): void {
       const videoId = page.videoId;
       const prepared = videoId
         ? await chrome.tabs
-            .sendMessage<MessageResponse<{ videoId: string }>>(tabId, { type: "PREPARE_AUDIO_STOP" })
+            .sendMessage<MessageResponse<{ videoId: string }>>(tabId, { type: "PREPARE_AUDIO_STOP", videoId })
             .catch(() => undefined)
         : undefined;
+      if (prepared && !prepared.ok) throw new Error(prepared.error);
       if (prepared?.ok && prepared.videoId !== videoId) {
         throw new Error("영상이 바뀌었습니다. 현재 탭에서 팝업을 다시 열어 주세요.");
       }

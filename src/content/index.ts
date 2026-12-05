@@ -332,7 +332,7 @@ function resetPausedAudioBuffer(event: Event): void {
 }
 
 function shouldAcceptAudioSegment(segment?: CaptionSegment): boolean {
-  if (segment?.source !== "audioStt") {
+  if (segment && segment.source !== "audioStt") {
     return true;
   }
 
@@ -415,7 +415,7 @@ function scheduleOverlayRefresh(delayMs = OVERLAY_REFRESH_DELAY_MS): void {
 
 function showAudioStatus(text: string): void {
   overlay.reconcilePlacement();
-  overlay.showStatus(text, settings);
+  overlay.showStatus(text, settings, "audioStt");
 }
 
 function setAudioControlStatus(text: string): void {
@@ -1088,6 +1088,7 @@ async function stopAudioFallback(force = false, captureVideoId = activeVideoId):
   audioStopRequested = true;
   stoppingAudioCapture = true;
   audioCaptureRequested = false;
+  overlay.clearAudioCaption();
   try {
     await chrome.runtime.sendMessage({ type: "STOP_AUDIO_CAPTURE", videoId: captureVideoId });
   } catch (error) {
@@ -1515,7 +1516,7 @@ function installObservers(): void {
             overlay.showSegmentError(message.segment, message.error, settings);
           }
         } else {
-          overlay.showError(message.error, settings);
+          overlay.showError(message.error, settings, "audioStt");
         }
       }
       sendResponse({ ok: true });
@@ -1613,7 +1614,8 @@ function installObservers(): void {
       }
       if (message.state !== "recording") {
         realtimePausedVideoId = "";
-        overlay.clearRealtimeCaption();
+        if (message.state === "idle") overlay.clearAudioCaption();
+        else overlay.clearRealtimeCaption();
       }
       if (message.state === "recording") {
         const shouldStopRecording =
@@ -1665,11 +1667,15 @@ function installObservers(): void {
     }
 
     if (message.type === "PREPARE_AUDIO_STOP") {
+      if (message.videoId && (message.videoId !== activeVideoId || message.videoId !== currentWatchVideoId())) {
+        sendResponse({ ok: false, error: "영상이 바뀌었습니다. 현재 재생 탭에서 다시 시도하세요." });
+        return;
+      }
       audioStopRequested = true;
       audioCaptureSuppressed = true;
       manualAudioStartPendingUntil = 0;
       realtimePausedVideoId = "";
-      overlay.clearRealtimeCaption();
+      overlay.clearAudioCaption();
       sendResponse({ ok: true, videoId: activeVideoId });
       return;
     }

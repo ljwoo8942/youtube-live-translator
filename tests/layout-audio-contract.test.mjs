@@ -99,15 +99,15 @@ test("audio status updates do not re-resolve the fullscreen player on every fram
   assert.ok(functionStart >= 0);
   assert.ok(startAudioStart >= 0);
   assert.doesNotMatch(audioStatusHelpers, /fullscreen|ensureOverlay|scheduleOverlayRefresh/);
-  assert.match(audioStatusHelpers, /overlay\.showStatus\(text, settings\)/);
+  assert.match(audioStatusHelpers, /overlay\.showStatus\(text, settings, "audioStt"\)/);
   assert.match(audioStatusHelpers, /overlay\.reconcilePlacement\(\)/);
   assert.match(audioStatusHelpers, /overlay\.setControlStatus\(text, settings\)/);
   assert.match(startAudioFallback, /setAudioControlStatus\("음성 STT 시작 중"\)/);
   assert.match(startAudioFallback, /setAudioControlStatus\("음성 STT 대기"\)/);
   assert.doesNotMatch(startAudioFallback, /overlay\.setControlStatus/);
   assert.match(overlay, /setControlStatus\(text: string, _settings: ContentSettings\): void \{\s*if \(!this\.host\?\.isConnected\) \{\s*return;/);
-  assert.match(overlay, /showStatus\(text: string, _settings: ContentSettings\): void \{\s*if \(!this\.host\?\.isConnected\) \{\s*return;/);
-  assert.doesNotMatch(overlay, /showStatus\(text: string, _settings: ContentSettings\): void \{[\s\S]{0,120}this\.ensure\(/);
+  assert.match(overlay, /showStatus\(text: string, _settings: ContentSettings, source\?: CaptionSource\): void \{\s*if \(!this\.host\?\.isConnected\) \{\s*return;/);
+  assert.doesNotMatch(overlay, /showStatus\(text: string, _settings: ContentSettings, source\?: CaptionSource\): void \{[\s\S]{0,120}this\.ensure\(/);
 });
 
 test("popup mini controls toggle only changes the overlay control visibility setting", () => {

@@ -63,7 +63,7 @@ export type RuntimeMessage =
       target?: "offscreen";
     }
   | { type: "PREPARE_AUDIO_CAPTURE" }
-  | { type: "PREPARE_AUDIO_STOP" }
+  | { type: "PREPARE_AUDIO_STOP"; videoId?: string }
   | {
       type: "RECONFIGURE_AUDIO_CAPTURE";
       tabId?: number;

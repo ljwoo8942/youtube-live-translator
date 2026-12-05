@@ -1,4 +1,4 @@
-import type { CaptionSegment, ContentSettings } from "../shared/types";
+import type { CaptionSegment, CaptionSource, ContentSettings } from "../shared/types";
 import { getVideoPage } from "../shared/videoSites";
 
 const isChzzk = getVideoPage(location.href)?.site === "chzzk";
@@ -15,6 +15,7 @@ export class TranslatorOverlay {
   private controlStatusLine: HTMLSpanElement | undefined;
   private player: HTMLElement | undefined;
   private hasTranslation = false;
+  private hasAudioContent = false;
   private realtimeCaptionTimer: number | undefined;
   private controlsBound = false;
   private controlAction: ((action: string) => void) | undefined;
@@ -369,6 +370,7 @@ export class TranslatorOverlay {
     this.setCaptionClearance(segment);
     this.host.dataset.empty = "false";
     this.hasTranslation = true;
+    this.hasAudioContent = segment.source === "audioStt";
     this.translationLine.textContent = translatedText;
     this.sourceLine.textContent = segment.text;
     this.statusLine.textContent = provider === "cache" ? "" : provider;
@@ -376,7 +378,7 @@ export class TranslatorOverlay {
     return true;
   }
 
-  showStatus(text: string, _settings: ContentSettings): void {
+  showStatus(text: string, _settings: ContentSettings, source?: CaptionSource): void {
     if (!this.host?.isConnected) {
       return;
     }
@@ -389,11 +391,13 @@ export class TranslatorOverlay {
     if (this.hasTranslation) {
       return;
     }
+    this.hasAudioContent = source === "audioStt";
     this.translationLine.textContent = text;
+    if (this.sourceLine) this.sourceLine.textContent = "";
     this.statusLine.textContent = text;
   }
 
-  showError(text: string, settings: ContentSettings): void {
+  showError(text: string, settings: ContentSettings, source?: CaptionSource): void {
     if (!this.host?.isConnected) {
       this.ensure(settings);
     }
@@ -404,7 +408,9 @@ export class TranslatorOverlay {
     this.host.dataset.empty = "false";
     this.host.style.setProperty("--ytlt-caption-clearance", "0px");
     this.hasTranslation = false;
+    this.hasAudioContent = source === "audioStt";
     this.translationLine.textContent = text;
+    if (this.sourceLine) this.sourceLine.textContent = "";
     this.statusLine.textContent = "";
   }
 
@@ -427,6 +433,7 @@ export class TranslatorOverlay {
     this.setCaptionClearance(segment);
     this.host.dataset.empty = "false";
     this.hasTranslation = false;
+    this.hasAudioContent = segment.source === "audioStt";
     this.translationLine.textContent = `번역 실패: ${error}`;
     this.sourceLine.textContent = segment.text;
     this.statusLine.textContent = `인식: ${segment.text}`;
@@ -442,6 +449,10 @@ export class TranslatorOverlay {
     if (this.realtimeCaptionTimer !== undefined) this.clear();
   }
 
+  clearAudioCaption(): void {
+    if (this.hasAudioContent) this.clear();
+  }
+
   clear(): void {
     this.cancelRealtimeCaptionTimer();
     if (!this.host || !this.translationLine || !this.sourceLine || !this.statusLine) {
@@ -450,6 +461,7 @@ export class TranslatorOverlay {
     this.host.dataset.empty = "true";
     this.host.style.setProperty("--ytlt-caption-clearance", "0px");
     this.hasTranslation = false;
+    this.hasAudioContent = false;
     this.translationLine.textContent = "";
     this.sourceLine.textContent = "";
     this.statusLine.textContent = "";
@@ -471,6 +483,7 @@ export class TranslatorOverlay {
     this.controlStatusLine = undefined;
     this.player = undefined;
     this.hasTranslation = false;
+    this.hasAudioContent = false;
     this.controlsBound = false;
     this.controlAction = undefined;
   }
