@@ -32,10 +32,13 @@ test("a stop queued for the previous video cannot release a reconfigured capture
   const track = { stop() { stoppedTracks += 1; } };
   const stream = { getTracks: () => [track] };
   const chrome = {
-    runtime: { onMessage: messages, sendMessage: async (message) => { statuses.push(message); } }
+    runtime: {
+      id: extensionId, getURL: (path) => `chrome-extension://${extensionId}/${path}`,
+      onMessage: messages, sendMessage: async (message) => { statuses.push(message); }
+    }
   };
   vm.runInNewContext(offscreenScript, {
-    chrome,
+    chrome, AbortController,
     console,
     navigator: { mediaDevices: { getUserMedia: async () => stream } },
     window: { setTimeout: () => 1, clearTimeout() {} },
@@ -52,8 +55,8 @@ test("a stop queued for the previous video cannot release a reconfigured capture
       stop() { this.state = "inactive"; }
     }
   });
-  const send = (type, payload = {}) => new Promise((resolve) => {
-    messages.emit({ type, target: "offscreen", tabId: 7, ...payload }, {}, resolve);
+  const send = (type, payload = {}, sender = {}) => new Promise((resolve) => {
+    messages.emit({ type, target: "offscreen", tabId: 7, ...payload }, sender, resolve);
   });
 
   assert.equal((await send("START_AUDIO_CAPTURE", { videoId: "old", streamId: "stream" })).ok, true);
@@ -65,20 +68,27 @@ test("a stop queued for the previous video cannot release a reconfigured capture
   assert.equal(current.activeVideoId, "new");
   assert.equal(stoppedTracks, 0);
   assert.ok(statuses.every((status) => status.state !== "idle"));
+  messages.emit({ type: "CAPTURE_SONG_SAMPLE", target: "offscreen", tabId: 7, videoId: "new" }, popup, () => {
+    assert.fail("the popup must not access the raw sample directly");
+  });
+  const recordSong = send("CAPTURE_SONG_SAMPLE", { videoId: "new" }, { id: extensionId, url: chrome.runtime.getURL("background.js") });
   assert.equal((await send("STOP_AUDIO_CAPTURE", { videoId: "new" })).ok, true);
+  assert.match((await recordSong).error, /취소/);
   assert.equal(stoppedTracks, 1);
 });
 
 function workerHarness({
   model = "qwen3-asr-0.6b", baseUrl = "http://127.0.0.1:8765/v1", hostError,
   sttProvider = "whisper", initiallyListening = false, nativePermission = true, navigateWhenReady = false,
-  captureStopFails = false, openAiKey = "test-key"
+  captureStopFails = false, openAiKey = "test-key", auddApiToken = "",
+  captureSongSample = async () => ({ ok: true, audioBase64: "bXVzaWM=", mimeType: "audio/webm;codecs=opus" })
 } = {}) {
   const commands = [];
   const events = [];
   const transports = [];
   const tabMessages = [];
   const realtimeRequests = [];
+  const songRequests = [];
   let listening = initiallyListening;
   let tabUrl = "https://chzzk.naver.com/video/123456";
   let offscreenOpen = false;
@@ -96,6 +106,10 @@ function workerHarness({
     onMessage: event(),
     async sendMessage(message) {
       if (message.type === "GET_OFFSCREEN_AUDIO_STATE") return { ok: true, recording: Boolean(capture), ...capture };
+      if (message.type === "CAPTURE_SONG_SAMPLE" && message.target === "offscreen") {
+        events.push("song sample");
+        return captureSongSample();
+      }
       if (message.type === "START_AUDIO_CAPTURE" && message.target === "offscreen") {
         events.push("capture");
         transports.push(message);
@@ -146,14 +160,22 @@ function workerHarness({
   };
   const storage = {
     translatorSettings: {
-      officialCaptionPolicyVersion: 1, sttProvider, whisper: { model, baseUrl }, openai: { apiKey: openAiKey }
+      officialCaptionPolicyVersion: 1, sttProvider, auddApiToken, whisper: { model, baseUrl }, openai: { apiKey: openAiKey }
     },
     translatorSettingsRevision: 1,
     translatorTranslationConfigRevision: 1
   };
+  const session = {};
   const chrome = {
     runtime,
-    storage: { local: { setAccessLevel: async () => {}, get: async () => storage }, onChanged: event() },
+    storage: {
+      local: { setAccessLevel: async () => {}, get: async () => storage }, onChanged: event(),
+      session: {
+        get: async () => ({ ...session }),
+        set: async (data) => { Object.assign(session, data); },
+        remove: async (key) => { delete session[key]; }
+      }
+    },
     tabs: {
       query: async () => [], get: (id, callback) => callback({ id, url: tabUrl }),
       sendMessage: async (_tabId, message) => { tabMessages.push(message); return { ok: true }; },
@@ -167,10 +189,23 @@ function workerHarness({
     }
   };
   vm.runInNewContext(workerScript, {
-    chrome, console, URL, AbortController, DOMException, TypeError, Response, setTimeout, clearTimeout,
+    chrome, console, URL, URLSearchParams, AbortController, AbortSignal, DOMException, TypeError, Response,
+    Blob, FormData, atob, setTimeout, clearTimeout,
     fetch: async (target, init) => {
-      const path = new URL(target).pathname;
+      const url = new URL(target);
+      const path = url.pathname;
       events.push(path);
+      if (url.origin === "https://api.audd.io") {
+        songRequests.push({ token: init.body.get("api_token"), file: init.body.get("file"), redirect: init.redirect });
+        return Response.json({ status: "success", result: { title: "光", artist: "歌手" } });
+      }
+      if (url.origin === "https://lrclib.net") {
+        songRequests.push({ title: url.searchParams.get("track_name"), artist: url.searchParams.get("artist_name") });
+        return Response.json([
+          { id: 1, trackName: "光", artistName: "別の歌手", plainLyrics: "wrong\nwrong\nwrong\nwrong" },
+          { id: 2, trackName: "光", artistName: "歌手", syncedLyrics: "[00:01.00] 첫 줄\n둘째 줄\n셋째 줄\n넷째 줄" }
+        ]);
+      }
       if (path === "/v1/realtime/translations/client_secrets") {
         realtimeRequests.push({ target, authorization: init.headers.Authorization, body: JSON.parse(init.body) });
         return Response.json({ value: "test-ephemeral-secret" });
@@ -180,7 +215,7 @@ function workerHarness({
     }
   });
   return {
-    commands, events, transports, tabMessages, realtimeRequests,
+    commands, events, transports, tabMessages, realtimeRequests, songRequests,
     closeServer: () => { listening = false; },
     navigate: (url) => { tabUrl = url; },
     updateSettings: (patch) => {
@@ -204,6 +239,49 @@ function workerHarness({
     })
   };
 }
+
+const audioLyricsLookup = { type: "AUDIO_LYRICS_LOOKUP", action: "find", tabId: 7, videoId: "chzzk:video:123456" };
+
+test("the popup identifies the captured song and receives lyrics for the matching artist", async () => {
+  const worker = workerHarness({ sttProvider: "realtimeTranslate", auddApiToken: "fixture-token" });
+  assert.equal((await worker.sendRuntime(audioLyricsLookup, popup)).ok, false);
+  assert.equal((await worker.capture()).ok, true);
+  const content = { id: extensionId, url: "https://chzzk.naver.com/video/123456", tab: { id: 7 } };
+  assert.equal((await worker.sendRuntime(audioLyricsLookup, content)).ok, false);
+  const contentSettings = await worker.sendRuntime({ type: "GET_SETTINGS" }, content);
+  assert.equal("auddApiToken" in contentSettings.settings, false);
+  assert.deepEqual(worker.songRequests, []);
+
+  const result = await worker.sendRuntime(audioLyricsLookup, popup);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.song)), { title: "光", artist: "歌手", lines: ["첫 줄", "둘째 줄", "셋째 줄", "넷째 줄"] });
+  assert.equal(worker.songRequests[0].token, "fixture-token");
+  assert.equal(await worker.songRequests[0].file.text(), "music");
+  assert.equal(worker.songRequests[0].redirect, "error");
+  assert.deepEqual(worker.songRequests[1], { title: "光", artist: "歌手" });
+  const saved = await worker.sendRuntime({ ...audioLyricsLookup, action: "status" }, popup);
+  assert.equal(saved.song.title, "光");
+  assert.ok(worker.tabMessages.some((message) => message.type === "LYRICS_ASSIST_STATUS" && message.state === "ready"));
+});
+
+test("stopping capture cancels a song lookup before the sample is uploaded", async () => {
+  let finishSample, sampleStarted;
+  const started = new Promise((resolve) => { sampleStarted = resolve; });
+  const worker = workerHarness({ sttProvider: "realtimeTranslate", auddApiToken: "fixture-token", captureSongSample: () => {
+    sampleStarted();
+    return new Promise((resolve) => { finishSample = resolve; });
+  } });
+  assert.equal((await worker.capture()).ok, true);
+  const lookup = worker.sendRuntime(audioLyricsLookup, popup);
+  await started;
+  assert.equal((await worker.sendRuntime(audioLyricsLookup, popup)).ok, false);
+  assert.equal((await worker.stopCapture()).ok, true);
+  finishSample({ ok: true, audioBase64: "bXVzaWM=", mimeType: "audio/webm" });
+  const result = await lookup;
+  assert.equal(result.ok, false);
+  assert.match(result.error, /취소/);
+  assert.deepEqual(worker.songRequests, []);
+});
 
 test("Realtime Translate starts only from the popup and requires an OpenAI API key before capturing", async () => {
   const missing = workerHarness({ sttProvider: "realtimeTranslate", openAiKey: "" });

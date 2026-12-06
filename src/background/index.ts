@@ -1,13 +1,14 @@
 import { loadSettings, loadSettingsSnapshot, patchSettings, toContentSettings } from "../shared/storage";
 import type { CaptionSegment, PageCaptionSnapshot, PageCaptionTrack, TranslatorSettings } from "../shared/types";
-import type { AudioCaptureStartResponse, AudioCaptureStopResponse, CaptionTranslationEntry, MessageResponse, RealtimeTranslationCapture, RuntimeMessage } from "../shared/messages";
-import { BLOCKED_HALLUCINATION_ERROR, getErrorMessage } from "../shared/messages";
+import type { AudioCaptureStartResponse, AudioCaptureStopResponse, AudioLyricsResult, CaptionTranslationEntry, MessageResponse, RealtimeTranslationCapture, RuntimeMessage, SongAudioSample } from "../shared/messages";
+import { BLOCKED_HALLUCINATION_ERROR, getErrorMessage, MAX_SONG_SAMPLE_BYTES } from "../shared/messages";
 import { needsLocalSttStart, usesNativeSttEndpoint } from "../shared/localStt";
 import { TRANSLATION_PROMPT_VERSION } from "../shared/translationVersion";
 import { getVideoPage, isChzzkVideoId, VIDEO_SITE_MATCHES } from "../shared/videoSites";
 import { assertTranscriptionReady, assertTranslationReady, isLocalBaseUrl, PRESERVED_ENGLISH_LYRIC_HOOKS, reviewLocalAudioTranslation, transcribeAudio, translateSegment, translateSegments } from "./providers";
 import { getLocalSttServerState, startLocalSttServer, stopLocalSttServer } from "./nativeStt";
 import { createRealtimeTranslationSecret } from "./realtimeTranslation";
+import { recognizeSong } from "./songRecognition";
 import { watchCapturedTabFullscreen } from "./capturedTabFullscreen";
 import {
   createCaptionCacheContext,
@@ -20,6 +21,7 @@ import {
   assistLyricsSegment,
   createLyricsAssistSession,
   searchLyricsCandidates,
+  searchLyricsForSong,
   setLyricsCandidates,
   type LyricsAssistSession,
   type LyricsMediaContext
@@ -99,6 +101,9 @@ const captionRequestControllers = new Map<number, AbortController>();
 let lastTranslationConfigRevision: number | undefined;
 const audioContextByTab = new Map<number, string[]>();
 const lyricsAssistByTab = new Map<number, LyricsAssistSession>();
+const AUDIO_LYRICS_RESULT_KEY = "audioLyricsResult";
+type StoredAudioLyricsResult = { tabId: number; videoId: string; song: AudioLyricsResult | null };
+let audioLyricsJob: { tabId: number; videoId: string; controller: AbortController } | undefined;
 type CaptionLyricsAssistState = {
   videoId: string;
   session: LyricsAssistSession;
@@ -1596,6 +1601,7 @@ function shouldStopCaptureAfterApiError(error: string): boolean {
 }
 
 function cancelAudioWork(tabId: number): void {
+  if (audioLyricsJob?.tabId === tabId) audioLyricsJob.controller.abort();
   audioRequestControllers.get(tabId)?.abort();
   audioRequestControllers.delete(tabId);
   streamTranslationQueuesByTab.get(tabId)?.controller.abort();
@@ -2513,6 +2519,9 @@ async function stopAudioCaptureInternal(tabId?: number, expectedVideoId?: string
   if (expectedVideoId && stoppedVideoId !== expectedVideoId) {
     return { ok: true };
   }
+  if (audioLyricsJob && audioLyricsJob.tabId === targetTabId && audioLyricsJob.videoId === stoppedVideoId) {
+    audioLyricsJob.controller.abort();
+  }
 
   if (tabId && liveTabIds.length > 0 && !liveTabIds.includes(tabId)) {
     await notifyTab(tabId, { type: "AUDIO_CAPTURE_STATUS", state: "idle", videoId: stoppedVideoId });
@@ -3058,6 +3067,55 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+async function findAudioLyrics(tabId: number, videoId: string): Promise<AudioLyricsResult | null> {
+  if (audioLyricsJob) throw new Error("곡 식별이 진행 중입니다.");
+  const controller = new AbortController();
+  audioLyricsJob = { tabId, videoId, controller };
+  try {
+    const settings = await loadSettings();
+    const token = settings.auddApiToken.trim();
+    if (!token) throw new Error("전체 설정에서 AudD API 토큰을 저장해 주세요.");
+    const capture = await getOffscreenAudioState();
+    if (!settings.enabled || !capture?.recording || capture.activeTabId !== tabId || capture.activeVideoId !== videoId) {
+      throw new Error("현재 영상에서 음성 시작을 누른 뒤 곡을 찾아 주세요.");
+    }
+    await chrome.storage.session.remove(AUDIO_LYRICS_RESULT_KEY);
+    controller.signal.throwIfAborted();
+    const sample = await chrome.runtime.sendMessage<MessageResponse<SongAudioSample>>({
+      type: "CAPTURE_SONG_SAMPLE", target: "offscreen", tabId, videoId
+    });
+    if (!sample?.ok) throw new Error(sample?.error ?? "곡 식별용 오디오를 받지 못했습니다.");
+    if (!sample.audioBase64 || sample.audioBase64.length > Math.ceil(MAX_SONG_SAMPLE_BYTES / 3) * 4 ||
+        !/^audio\/(?:webm|ogg)(?:;|$)/i.test(sample.mimeType)) {
+      throw new Error("곡 식별용 오디오 형식이나 크기가 올바르지 않습니다.");
+    }
+    const currentSettings = await loadSettings();
+    if (!currentSettings.enabled || currentSettings.auddApiToken.trim() !== token || getVideoPage(await getTabUrl(tabId))?.videoId !== videoId) {
+      throw new Error("영상이나 곡 식별 설정이 바뀌었습니다. 다시 시도해 주세요.");
+    }
+    controller.signal.throwIfAborted();
+    const track = await recognizeSong(new Blob([base64ToArrayBuffer(sample.audioBase64)], { type: sample.mimeType }), token, controller.signal);
+    const candidates = track ? await searchLyricsForSong(track, controller.signal) : [];
+    if (getVideoPage(await getTabUrl(tabId))?.videoId !== videoId) throw new Error("영상이 바뀌었습니다. 다시 시도해 주세요.");
+    controller.signal.throwIfAborted();
+    const song = track ? { ...track, lines: candidates[0]?.lines.slice(0, 300) ?? [] } : null;
+    await chrome.storage.session.set({ [AUDIO_LYRICS_RESULT_KEY]: { tabId, videoId, song } satisfies StoredAudioLyricsResult });
+    if (!controller.signal.aborted && candidates.length && currentSettings.lyricsAssistEnabled &&
+        currentSettings.contentMode !== "spoken" && isActiveAudioSession(tabId, videoId)) {
+      const session = createLyricsAssistSession(videoId);
+      setLyricsCandidates(session, candidates);
+      lyricsAssistByTab.set(tabId, session);
+      notifyLyricsAssistStatus(tabId, videoId, "ready", candidates.length);
+    }
+    return song;
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("음성 캡처가 바뀌어 곡 식별을 취소했습니다.");
+    throw error;
+  } finally {
+    audioLyricsJob = undefined;
+  }
+}
+
 chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
   const message = rawMessage as RuntimeMessage & { streamId?: string };
   if ("target" in message && message.target === "offscreen") {
@@ -3116,6 +3174,23 @@ chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
           settings: toContentSettings(snapshot.settings, snapshot.translationConfigRevision),
           revision: snapshot.revision
         });
+        return;
+      }
+
+      if (message.type === "AUDIO_LYRICS_LOOKUP") {
+        if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html") ||
+            !Number.isInteger(message.tabId) || getVideoPage(await getTabUrl(message.tabId))?.videoId !== message.videoId) {
+          sendResponse({ ok: false, error: "현재 재생 탭의 팝업에서 곡을 찾아 주세요." });
+          return;
+        }
+        if (message.action === "find") {
+          sendResponse({ ok: true, song: await findAudioLyrics(message.tabId, message.videoId) });
+        } else {
+          const stored = await chrome.storage.session.get<Record<string, StoredAudioLyricsResult | undefined>>(AUDIO_LYRICS_RESULT_KEY);
+          const saved = stored[AUDIO_LYRICS_RESULT_KEY];
+          const song = saved && saved.tabId === message.tabId && saved.videoId === message.videoId ? saved.song : undefined;
+          sendResponse({ ok: true, song });
+        }
         return;
       }
 

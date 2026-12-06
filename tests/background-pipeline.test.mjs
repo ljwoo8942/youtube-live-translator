@@ -719,6 +719,7 @@ test("pretranslation cancelled during lyrics assistance cannot admit a stale API
 function audioStopHarness({ liveTabs = [], state, activeTab, activeVideo, offscreen = false } = {}) {
   const sent = [], notices = [], cleared = [], cancelled = [];
   const context = functions("src/background/index.ts", ["stopAudioCaptureInternal", "getOffscreenAudioState"], {
+    audioLyricsJob: undefined,
     activeAudioTabId: activeTab, activeAudioVideoId: activeVideo,
     liveCapturedTabIds: async () => liveTabs,
     hasOffscreenDocument: async () => offscreen,

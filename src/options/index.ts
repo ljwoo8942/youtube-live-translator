@@ -623,6 +623,11 @@ function render(): void {
               <input id="lyricsAssistEnabled" type="checkbox" />
               <span>제목·설명의 가사 검색으로 공식 자막 문맥 보조 + STT 보정</span>
             </label>
+            <label>
+              오디오 곡 식별용 AudD API 토큰
+              <input id="auddApiToken" type="password" autocomplete="off" />
+              <span class="hint">팝업에서 오디오로 곡 찾기를 누르면 탭 음성 약 10초를 AudD에 보냅니다.</span>
+            </label>
             <label class="check">
               <input id="speakerTurnDetection" type="checkbox" />
               <span>다화자 발화 분리 - 화자 이름은 추정하지 않고 발화 경계를 줄별로 유지</span>
@@ -975,6 +980,7 @@ function fillValues(): void {
   setInput("pretranslateEnabled", settings.pretranslateEnabled);
   setInput("miniControlsEnabled", settings.miniControlsEnabled);
   setInput("lyricsAssistEnabled", settings.lyricsAssistEnabled);
+  setInput("auddApiToken", settings.auddApiToken);
   setInput("streamingSttEnabled", settings.streamingSttEnabled);
   setInput("streamingSttEndpoint", settings.streamingSttEndpoint);
   setInput("speakerTurnDetection", settings.speakerTurnDetection);
@@ -1046,6 +1052,7 @@ function collectSettings(): TranslatorSettings {
     miniControlsEnabled: checkboxValue("miniControlsEnabled"),
     miniControlsCollapsed: settings.miniControlsCollapsed,
     lyricsAssistEnabled: checkboxValue("lyricsAssistEnabled"),
+    auddApiToken: inputValue("auddApiToken"),
     streamingSttEnabled: checkboxValue("streamingSttEnabled"),
     streamingSttEndpoint: inputValue("streamingSttEndpoint", DEFAULT_SETTINGS.streamingSttEndpoint),
     speakerTurnDetection: checkboxValue("speakerTurnDetection"),

@@ -5,6 +5,10 @@ import type {
   TranslatorSettings
 } from "./types";
 export const BLOCKED_HALLUCINATION_ERROR = "환각 의심 번역 결과를 차단했습니다.";
+export const MAX_SONG_SAMPLE_BYTES = 256 * 1024;
+
+export type AudioLyricsResult = { title: string; artist: string; lines: string[] };
+export type SongAudioSample = { audioBase64: string; mimeType: string };
 
 export type CaptionTranslationEntry = {
   id: string;
@@ -83,6 +87,8 @@ export type RuntimeMessage =
   | { type: "RESET_AUDIO_CAPTURE_BUFFER"; tabId?: number; videoId: string; target?: "offscreen" }
   | { type: "STOP_AUDIO_CAPTURE"; tabId?: number; videoId?: string; target?: "offscreen" }
   | { type: "GET_OFFSCREEN_AUDIO_STATE"; target?: "offscreen" }
+  | { type: "CAPTURE_SONG_SAMPLE"; target: "offscreen"; tabId: number; videoId: string }
+  | { type: "AUDIO_LYRICS_LOOKUP"; action: "find" | "status"; tabId: number; videoId: string }
   | { type: "LOCAL_STT_SERVER"; action: "status" | "start" | "stop" }
   | { type: "AUDIO_CHUNK"; tabId: number; videoId: string; audioBase64: string; mimeType: string }
   | { type: "AUDIO_TRANSCRIPT"; tabId: number; videoId: string; segment: CaptionSegment }

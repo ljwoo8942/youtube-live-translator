@@ -1,4 +1,5 @@
-import type { MessageResponse, RealtimeTranslationCapture, RuntimeMessage } from "../shared/messages";
+import { getErrorMessage, MAX_SONG_SAMPLE_BYTES } from "../shared/messages";
+import type { MessageResponse, RealtimeTranslationCapture, RuntimeMessage, SongAudioSample } from "../shared/messages";
 import { openRealtimeTranslation, type RealtimeTranslationConnection } from "./realtimeTranslation";
 
 let activeStream: MediaStream | undefined;
@@ -16,6 +17,7 @@ let recorderRevision = 0;
 let activeAudioChunkMs = 8000;
 let activeMode: "stream" | "chunk" | "realtime" | undefined;
 let realtimeCapture: { revision: number; connection?: RealtimeTranslationConnection } | undefined;
+let songSampleController: AbortController | undefined;
 let cyclingRecorder = false;
 let stoppingCapture = false;
 let streamSequence = 0;
@@ -24,6 +26,7 @@ let lastClientStreamStatusAt = 0;
 let captureLifecycleQueue: Promise<void> = Promise.resolve();
 const discardedRecorders = new WeakSet<MediaRecorder>();
 const MAX_STREAM_BUFFER_BYTES = 32_000;
+const SONG_SAMPLE_MS = 10_000;
 
 type StreamingConfig = {
   endpoint: string;
@@ -116,6 +119,54 @@ function blobToBase64(blob: Blob): Promise<string> {
     });
     reader.readAsDataURL(blob);
   });
+}
+
+async function captureSongSample(tabId: number, videoId: string): Promise<SongAudioSample> {
+  if (!activeStream || !activeMode || stoppingCapture || activeTabId !== tabId || activeVideoId !== videoId) {
+    throw new Error("현재 영상에서 음성 시작을 누른 뒤 곡을 찾아 주세요.");
+  }
+  if (songSampleController) throw new Error("현재 곡의 오디오를 수집 중입니다.");
+  const controller = new AbortController();
+  songSampleController = controller;
+  try {
+    const mimeType = chooseMimeType() || "audio/webm";
+    const recorder = new MediaRecorder(activeStream, { mimeType, audioBitsPerSecond: 64_000 });
+    const sample = await new Promise<Blob>((resolve, reject) => {
+      const chunks: Blob[] = [];
+      const listeners = new AbortController();
+      const timer = window.setTimeout(() => {
+        if (recorder.state !== "inactive") recorder.stop();
+      }, SONG_SAMPLE_MS);
+      const cleanup = () => {
+        window.clearTimeout(timer);
+        listeners.abort();
+      };
+      const fail = (error: unknown) => {
+        cleanup();
+        if (recorder.state !== "inactive") recorder.stop();
+        reject(error);
+      };
+      const options = { signal: listeners.signal };
+      recorder.addEventListener("dataavailable", ({ data }) => chunks.push(data), options);
+      recorder.addEventListener("stop", () => {
+        cleanup();
+        resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
+      }, options);
+      recorder.addEventListener("error", () => fail(new Error("곡 식별용 오디오를 녹음하지 못했습니다.")), options);
+      controller.signal.addEventListener("abort", () => fail(new Error("곡 식별용 오디오 수집이 취소됐습니다.")), options);
+      try {
+        recorder.start();
+      } catch (error) {
+        fail(error);
+      }
+    });
+    if (!sample.size || sample.size > MAX_SONG_SAMPLE_BYTES) throw new Error("곡 식별용 오디오 샘플을 읽지 못했습니다.");
+    const audioBase64 = await blobToBase64(sample);
+    controller.signal.throwIfAborted();
+    return { audioBase64, mimeType: sample.type };
+  } finally {
+    songSampleController = undefined;
+  }
 }
 
 function startRecorderCycle(): void {
@@ -428,6 +479,7 @@ async function stopCapture(): Promise<{ tabId?: number; videoId?: string }> {
   const stoppedVideoId = activeVideoId;
   stoppingCapture = true;
   try {
+    songSampleController?.abort();
     clearChunkTimer();
     cyclingRecorder = false;
     closeRealtimeCapture();
@@ -485,6 +537,7 @@ async function reconfigureCapture(
 
   stoppingCapture = true;
   try {
+    songSampleController?.abort();
     discardActiveRecorder();
     closeRealtimeCapture();
     teardownStreamingNodes();
@@ -524,6 +577,7 @@ function resetCaptureBuffer(tabId: number, videoId: string): void {
   if (!activeStream || activeTabId !== tabId || activeVideoId !== videoId) {
     return;
   }
+  songSampleController?.abort();
   if (activeMode === "realtime") {
     realtimeCapture?.connection?.resetTranscript();
     return;
@@ -598,10 +652,19 @@ function enqueueCaptureLifecycle<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
-chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((rawMessage, sender, sendResponse) => {
   const message = rawMessage as RuntimeMessage;
   if (!("target" in message) || message.target !== "offscreen") {
     return false;
+  }
+
+  if (message.type === "CAPTURE_SONG_SAMPLE") {
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("background.js")) return false;
+    void captureSongSample(message.tabId, message.videoId).then(
+      (sample) => sendResponse({ ok: true, ...sample }),
+      (error) => sendResponse({ ok: false, error: getErrorMessage(error) })
+    );
+    return true;
   }
 
   void (async () => {

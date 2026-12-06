@@ -1,6 +1,7 @@
 import type { TranslatorSettings } from "./types";
 
 export const SETTINGS_KEY = "translatorSettings";
+export const AUDD_API_URL = "https://api.audd.io/";
 
 export const DEFAULT_SETTINGS: TranslatorSettings = {
   enabled: true,
@@ -10,6 +11,7 @@ export const DEFAULT_SETTINGS: TranslatorSettings = {
   miniControlsEnabled: true,
   miniControlsCollapsed: false,
   lyricsAssistEnabled: true,
+  auddApiToken: "",
   streamingSttEnabled: true,
   streamingSttEndpoint: "ws://127.0.0.1:8765/v1/audio/stream",
   speakerTurnDetection: true,

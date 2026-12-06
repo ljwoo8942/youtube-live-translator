@@ -86,6 +86,7 @@ export type TranslatorSettings = {
   miniControlsEnabled: boolean;
   miniControlsCollapsed: boolean;
   lyricsAssistEnabled: boolean;
+  auddApiToken: string;
   streamingSttEnabled: boolean;
   streamingSttEndpoint: string;
   speakerTurnDetection: boolean;
@@ -107,7 +108,7 @@ export type TranslatorSettings = {
 // endpoints and credentials inside trusted extension contexts.
 export type ContentSettings = Omit<
   TranslatorSettings,
-  "openai" | "apiStt" | "ollama" | "lmStudio" | "whisper"
+  "openai" | "apiStt" | "ollama" | "lmStudio" | "whisper" | "auddApiToken"
 > & {
   streamingSttModel: string;
   translationConfigRevision: number;

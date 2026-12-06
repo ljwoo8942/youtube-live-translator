@@ -1,6 +1,8 @@
 import { loadSettings } from "../shared/storage";
+import { AUDD_API_URL } from "../shared/defaults";
 import { needsLocalSttStart, usesNativeSttEndpoint } from "../shared/localStt";
-import type { AudioCaptureStartResponse, AudioCaptureStopResponse, LocalSttServerState, MessageResponse } from "../shared/messages";
+import { requestProviderPermissions } from "../shared/providerPermissions";
+import type { AudioCaptureStartResponse, AudioCaptureStopResponse, AudioLyricsResult, LocalSttServerState, MessageResponse } from "../shared/messages";
 import type { ContentMode, InputMode, SttProvider, TranslationProvider, TranslatorSettings } from "../shared/types";
 import { getVideoPage } from "../shared/videoSites";
 import "./style.css";
@@ -89,6 +91,55 @@ function setStatus(text: string): void {
   if (node) {
     node.textContent = text;
   }
+}
+
+function bindAudioLyrics(tabId: number, videoId: string): void {
+  const button = document.querySelector<HTMLButtonElement>("#findAudioLyrics");
+  const status = document.querySelector<HTMLOutputElement>("#audioLyricsStatus");
+  const details = document.querySelector<HTMLDetailsElement>("#audioLyricsDetails");
+  const lyrics = document.querySelector<HTMLDivElement>("#audioLyricsText");
+  if (!button || !status || !details || !lyrics) return;
+  let searching = false;
+  let searchStarted = false;
+  const query = (action: "find" | "status") => chrome.runtime.sendMessage<MessageResponse<{ song?: AudioLyricsResult | null }>>({
+    type: "AUDIO_LYRICS_LOOKUP", action, tabId, videoId
+  });
+  const display = (song?: AudioLyricsResult | null, notice?: string) => {
+    status.textContent = notice ?? (song
+      ? `${song.title} · ${song.artist}${song.lines.length ? "" : " · 가사 없음"}`
+      : song === null ? "오디오에서 곡을 식별하지 못했습니다." : "");
+    lyrics.textContent = song?.lines.join("\n") ?? "";
+    details.hidden = !lyrics.textContent;
+    details.open = !details.hidden;
+  };
+  void query("status").then((reply) => {
+    if (!searchStarted && reply?.ok) display(reply.song);
+  }).catch(() => undefined);
+
+  button.addEventListener("click", () => {
+    if (searching || actionPending || popupClosing) return;
+    if (!settings.auddApiToken.trim()) {
+      display(undefined, "전체 설정에서 AudD API 토큰을 저장해 주세요.");
+      return;
+    }
+    searchStarted = true;
+    searching = true;
+    button.setAttribute("aria-disabled", "true");
+    display(undefined, "오디오를 수집해 곡을 찾는 중입니다.");
+    void (async () => {
+      await requestProviderPermissions([AUDD_API_URL]);
+      const tab = await activeTab();
+      if (tab?.id !== tabId || getVideoPage(tab.url)?.videoId !== videoId) {
+        throw new Error("영상이 바뀌었습니다. 현재 재생 탭에서 다시 시도하세요.");
+      }
+      const reply = await query("find");
+      if (!reply?.ok) throw new Error(reply?.error ?? "곡 식별 결과를 받지 못했습니다.");
+      display(reply.song);
+    })().catch((error) => display(undefined, getErrorMessage(error))).finally(() => {
+      searching = false;
+      button.removeAttribute("aria-disabled");
+    });
+  });
 }
 
 function localSttStatusText(state: LocalSttServerState): string {
@@ -307,6 +358,15 @@ function render(): void {
       </div>
       <div id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></div>
 
+      ${currentTabPage.videoId ? `<section class="audio-lyrics" aria-label="음악 가사 검색">
+        <button id="findAudioLyrics">오디오로 곡 찾기</button>
+        <output id="audioLyricsStatus" aria-live="polite"></output>
+        <details id="audioLyricsDetails" hidden>
+          <summary>찾은 가사</summary>
+          <div id="audioLyricsText" tabindex="0"></div>
+        </details>
+      </section>` : ""}
+
       <section class="quick-status">
         <div class="status-row">
           <span class="status-dot ${isRecommendedFlow ? "ok" : ""}"></span>
@@ -407,6 +467,7 @@ function render(): void {
   if (targetLanguage) targetLanguage.value = settings.targetLanguage;
   if (miniControlsEnabled) miniControlsEnabled.checked = settings.miniControlsEnabled;
   if (correctionToggle) correctionToggle.checked = correctionEnabled;
+  if (currentTabId && currentTabPage.videoId) bindAudioLyrics(currentTabId, currentTabPage.videoId);
 
   enabled?.addEventListener("change", () => {
     runAction(async () => {
