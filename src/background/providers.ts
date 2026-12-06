@@ -1530,9 +1530,19 @@ async function transcribeOpenAiCompatible(config: {
   mimeType: string;
   sourceLanguage: string;
   contentMode?: string;
+  localOnly?: boolean;
   signal?: AbortSignal;
 }): Promise<string> {
   config.signal?.throwIfAborted();
+  const sttUrl = joinOpenAiUrl(config.baseUrl, config.endpoint);
+  const isLocal = isLocalBaseUrl(sttUrl);
+  if (config.localOnly) {
+    if (!isLocal) throw new Error("곡 식별에는 로컬 STT 주소(127.0.0.1 또는 localhost)를 설정하세요.");
+    const url = new URL(sttUrl);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password) {
+      throw new Error("곡 식별에 사용할 로컬 STT 주소를 확인하세요.");
+    }
+  }
   const form = new FormData();
   const blob = new Blob([config.audioBuffer], { type: config.mimeType || "audio/webm" });
   form.append("file", blob, "youtube-audio.webm");
@@ -1547,18 +1557,20 @@ async function transcribeOpenAiCompatible(config: {
     form.append("content_mode", config.contentMode);
   }
 
-  const sttUrl = joinOpenAiUrl(config.baseUrl, config.endpoint);
-  const isLocal = isLocalBaseUrl(sttUrl);
   let response: Response;
   try {
     response = await fetchWithTimeout(sttUrl, {
       method: "POST",
       signal: config.signal,
+      redirect: config.localOnly ? "error" : undefined,
       headers: { ...authHeaders(config.apiKey, config.authHeaderMode), ...(isLocal ? LOCAL_STT_HEADERS : {}) },
       body: form
     }, isLocal ? 120_000 : 60_000);
   } catch (error) {
     throwIfCancelled(error, config.signal);
+    if (config.localOnly && isFetchNetworkError(error)) {
+      throw new Error(`로컬 곡 식별 서버에 연결하지 못했습니다. ${LOCAL_STT_START_HINT}`);
+    }
     if (isLocal) {
       throw localSttConnectionError(error);
     }
@@ -1578,7 +1590,8 @@ async function transcribeWithWhisperSettings(
   settings: TranslatorSettings,
   audioBuffer: ArrayBuffer,
   mimeType: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  localOnly = false
 ): Promise<string> {
   return transcribeOpenAiCompatible({
     baseUrl: settings.whisper.baseUrl,
@@ -1589,8 +1602,18 @@ async function transcribeWithWhisperSettings(
     mimeType,
     sourceLanguage: settings.sourceLanguage,
     contentMode: settings.contentMode,
+    localOnly,
     signal
   });
+}
+
+export function transcribeSongSample(
+  settings: TranslatorSettings,
+  audioBuffer: ArrayBuffer,
+  mimeType: string,
+  signal: AbortSignal
+): Promise<string> {
+  return transcribeWithWhisperSettings({ ...settings, contentMode: "lyrics" }, audioBuffer, mimeType, signal, true);
 }
 
 export async function transcribeAudio(

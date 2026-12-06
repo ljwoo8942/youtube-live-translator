@@ -14,6 +14,7 @@ import {
 } from "../src/background/lyricsAssist.ts";
 import {
   createCorrectionMatchSession,
+  findSongByLyrics,
   matchCorrectionSegment
 } from "../src/background/correctionMatcher.ts";
 import {
@@ -1049,7 +1050,7 @@ test("audio correction waits for two sequential lyric matches", () => {
   assert.equal(matchCorrectionSegment(session, segment("b", "また会おう"), true)?.translatedText, "다시 만나자");
 });
 
-test("correction library import validates its format and required translations", () => {
+test("correction library accepts original lyrics without a preview translation", () => {
   assert.throws(
     () => normalizeCorrectionLibrary({ format: "other", version: 1, songs: [] }),
     /지원하지 않는 교정 사전/
@@ -1059,10 +1060,40 @@ test("correction library import validates its format and required translations",
       normalizeSongCorrection({
         title: "Song",
         artist: "Singer",
-        lines: [{ source: "原文", translation: "" }]
+        lines: [{ source: "原文", translation: 12 }]
       }),
     /교정 번역/
   );
+  const song = normalizeSongCorrection({ title: "Song", artist: "Singer", videoIds: ["video"], lines: [{ source: "原文", translation: "" }] });
+  const session = createCorrectionMatchSession({ videoId: "video", title: "Song", author: "Singer", isLive: false }, [song]);
+  assert.equal(song.lines[0].translation, "");
+  assert.equal(matchCorrectionSegment(session, { source: "youtubeTimedText", text: "原文" }, true), undefined);
+});
+
+test("local song matching tolerates a partial excerpt and a transcription error across lyric lines", async () => {
+  const source = ["夕暮れの橋を渡る", "星が川面にほどけていく", "誰かの歌が遠くにひびく"];
+  const song = normalizeSongCorrection({
+    title: "夕暮れ", artist: "声", lines: source.map((text) => ({ source: text, translation: "" }))
+  });
+  const signal = new AbortController().signal;
+  const match = await findSongByLyrics("暮れの橋をわたる。星が川面にほどけていく", [song], "live", signal);
+  assert.equal(match?.song.id, song.id);
+  assert.deepEqual(match?.lines, source);
+  assert.equal(await findSongByLyrics("星が川面", [song], "live", signal), undefined);
+  assert.equal(await findSongByLyrics("留守番電話にメッセージを録音します", [song], "live", signal), undefined);
+  const multiple = { ...song, id: "another", artist: "別の声" };
+  assert.equal(await findSongByLyrics(source.slice(0, 2).join(" "), [song, multiple], "live", signal), undefined);
+});
+
+test("local song matching identifies registered cover lyrics", async () => {
+  const chorus = "바닷가에 서서 이 작은 등대를 기억해";
+  const song = normalizeSongCorrection({
+    title: "밤의 노래", artist: "테스트", lines: [{ id: "base", source: "산책길을 따라 차가운 바람이 불어", translation: "" }],
+    variants: [{ name: "커버", lineOverrides: [{ baseLineId: "base", source: chorus, translation: "" }] }]
+  });
+  const result = await findSongByLyrics(chorus, [song], "live", new AbortController().signal);
+  assert.equal(result?.song.title, "밤의 노래");
+  assert.deepEqual(result?.lines, [chorus]);
 });
 
 test("correction management is isolated from audio capture and player layout", () => {

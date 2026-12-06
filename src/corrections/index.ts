@@ -144,7 +144,7 @@ function staticShell(): string {
             <summary>가사 일괄 편집</summary>
             <div class="bulk-grid">
               <label>원문<textarea id="bulkSource" rows="8"></textarea></label>
-              <label>교정 번역<textarea id="bulkTranslation" rows="8"></textarea></label>
+              <label>교정 번역 (선택)<textarea id="bulkTranslation" rows="8"></textarea></label>
             </div>
             <div class="bulk-actions">
               <button id="loadBulk">현재 줄 불러오기</button>
@@ -622,7 +622,7 @@ async function importFile(file: File): Promise<void> {
   savedBulkState = bulkEditorState();
   renderLines();
   updateDirtyState();
-  setStatus(`${lines.length}개 원문 줄을 가져왔습니다. 번역을 입력한 뒤 저장하세요.`, "success");
+  setStatus(`${lines.length}개 원문 줄을 가져왔습니다. 곡 정보와 가사를 저장하세요.`, "success");
 }
 
 function bindEvents(): void {

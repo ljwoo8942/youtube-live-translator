@@ -112,6 +112,11 @@ function requiredText(value: unknown, label: string): string {
   return text;
 }
 
+function lyricTranslation(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new Error(`${label} 형식이 올바르지 않습니다.`);
+  return value.trim();
+}
+
 function correctionLine(value: unknown, index: number): CorrectionLine {
   if (!isObject(value)) {
     throw new Error(`${index + 1}번째 교정 줄 형식이 올바르지 않습니다.`);
@@ -119,7 +124,7 @@ function correctionLine(value: unknown, index: number): CorrectionLine {
   return {
     id: optionalText(value.id) ?? crypto.randomUUID(),
     source: requiredText(value.source, `${index + 1}번째 원문`),
-    translation: requiredText(value.translation, `${index + 1}번째 교정 번역`),
+    translation: lyricTranslation(value.translation, `${index + 1}번째 교정 번역`),
     startMs: optionalNumber(value.startMs),
     endMs: optionalNumber(value.endMs),
     note: optionalText(value.note)
@@ -134,7 +139,7 @@ function coverLineOverride(value: unknown, index: number): CoverLineOverride {
     id: optionalText(value.id) ?? crypto.randomUUID(),
     baseLineId: optionalText(value.baseLineId),
     source: requiredText(value.source, `${index + 1}번째 커버 원문`),
-    translation: requiredText(value.translation, `${index + 1}번째 커버 번역`)
+    translation: lyricTranslation(value.translation, `${index + 1}번째 커버 번역`)
   };
 }
 
@@ -161,7 +166,7 @@ export function normalizeSongCorrection(value: unknown): SongCorrection {
   const now = Date.now();
   const lines = Array.isArray(value.lines) ? value.lines.map(correctionLine) : [];
   if (lines.length === 0) {
-    throw new Error("원문과 교정 번역을 한 줄 이상 입력하세요.");
+    throw new Error("원문 가사를 한 줄 이상 입력하세요.");
   }
   return {
     id: optionalText(value.id) ?? crypto.randomUUID(),

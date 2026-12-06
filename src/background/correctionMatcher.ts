@@ -9,6 +9,8 @@ const OFFICIAL_MATCH_THRESHOLD = 0.86;
 const AUDIO_MATCH_THRESHOLD = 0.68;
 const AUDIO_MATCHES_TO_ACTIVATE = 2;
 const MISSES_TO_DEACTIVATE = 3;
+const MIN_SONG_MATCH_SCORE = 0.76;
+const MIN_SONG_MATCH_MARGIN = 0.08;
 
 type EffectiveCorrectionLine = {
   id: string;
@@ -145,6 +147,63 @@ function effectiveLines(song: SongCorrection, variant?: CoverVariant): Effective
   return lines;
 }
 
+function transcriptMatchScore(query: string, pairs: Set<string>, lyrics: string): number {
+  if (lyrics.includes(query)) return 1;
+  if (lyrics.length < query.length * MIN_SONG_MATCH_SCORE) return 0;
+
+  const sharedPairs = new Set(characterPairs(lyrics).filter((pair) => pairs.has(pair)));
+  if (sharedPairs.size < pairs.size / 2) return 0;
+
+  // Allow the excerpt to start or end anywhere in the song.
+  const distances = Uint16Array.from({ length: query.length + 1 }, (_, index) => index);
+  let bestDistance = query.length;
+  for (let row = 0; row < lyrics.length; row += 1) {
+    let diagonal = 0;
+    for (let column = 1; column <= query.length; column += 1) {
+      const previous = distances[column];
+      distances[column] = Math.min(previous + 1, distances[column - 1] + 1,
+        diagonal + Number(lyrics[row] !== query[column - 1]));
+      diagonal = previous;
+    }
+    bestDistance = Math.min(bestDistance, distances[query.length]);
+  }
+  return 1 - bestDistance / query.length;
+}
+
+export async function findSongByLyrics(
+  transcript: string,
+  songs: SongCorrection[],
+  videoId: string,
+  signal: AbortSignal
+): Promise<{ song: SongCorrection; lines: string[] } | undefined> {
+  const query = normalizeText(transcript).slice(0, 180);
+  const pairs = new Set(characterPairs(query));
+  if (query.length < 12 || pairs.size < 8) return undefined;
+
+  const scores = new Map<string, { song: SongCorrection; lines: string[]; score: number }>();
+  for (const [index, song] of songs.entries()) {
+    if (index && index % 16 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    signal.throwIfAborted();
+    if (!song.enabled) continue;
+
+    const key = `${normalizeText(song.title)}\u0000${normalizeText(song.artist)}`;
+    for (const variant of [undefined, ...song.variants.filter((entry) => entry.lineOverrides.length > 0)]) {
+      const lines = effectiveLines(song, variant).map((line) => line.source);
+      const score = transcriptMatchScore(query, pairs, normalizeText(lines.join("\n")));
+      if (score <= 0) continue;
+      const previous = scores.get(key);
+      if (!previous || score > previous.score || (score === previous.score && variant?.videoIds.includes(videoId))) {
+        scores.set(key, { song, lines, score });
+      }
+    }
+  }
+  const [best, runnerUp] = [...scores.values()].sort((left, right) => right.score - left.score);
+  if (!best || best.score < MIN_SONG_MATCH_SCORE || (runnerUp && best.score - runnerUp.score < MIN_SONG_MATCH_MARGIN)) {
+    return undefined;
+  }
+  return best;
+}
+
 function songMetadataScore(song: SongCorrection, media: CorrectionMediaContext): number {
   const titleScore = Math.max(
     metadataTextSimilarity(song.title, media.title),
@@ -268,7 +327,7 @@ export function matchCorrectionSegment(
     }
   }
 
-  if (isAudio && !session.active) {
+  if (!match.line.translation || (isAudio && !session.active)) {
     return undefined;
   }
   return {

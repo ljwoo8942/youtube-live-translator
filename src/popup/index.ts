@@ -1,7 +1,5 @@
 import { loadSettings } from "../shared/storage";
-import { AUDD_API_URL } from "../shared/defaults";
 import { needsLocalSttStart, usesNativeSttEndpoint } from "../shared/localStt";
-import { requestProviderPermissions } from "../shared/providerPermissions";
 import type { AudioCaptureStartResponse, AudioCaptureStopResponse, AudioLyricsResult, LocalSttServerState, MessageResponse } from "../shared/messages";
 import type { ContentMode, InputMode, SttProvider, TranslationProvider, TranslatorSettings } from "../shared/types";
 import { getVideoPage } from "../shared/videoSites";
@@ -106,8 +104,8 @@ function bindAudioLyrics(tabId: number, videoId: string): void {
   });
   const display = (song?: AudioLyricsResult | null, notice?: string) => {
     status.textContent = notice ?? (song
-      ? `${song.title} · ${song.artist}${song.lines.length ? "" : " · 가사 없음"}`
-      : song === null ? "오디오에서 곡을 식별하지 못했습니다." : "");
+      ? `${song.title} · ${song.artist}`
+      : song === null ? "로컬 가사 목록에서 일치하는 곡을 찾지 못했습니다." : "");
     lyrics.textContent = song?.lines.join("\n") ?? "";
     details.hidden = !lyrics.textContent;
     details.open = !details.hidden;
@@ -118,16 +116,11 @@ function bindAudioLyrics(tabId: number, videoId: string): void {
 
   button.addEventListener("click", () => {
     if (searching || actionPending || popupClosing) return;
-    if (!settings.auddApiToken.trim()) {
-      display(undefined, "전체 설정에서 AudD API 토큰을 저장해 주세요.");
-      return;
-    }
     searchStarted = true;
     searching = true;
     button.setAttribute("aria-disabled", "true");
-    display(undefined, "오디오를 수집해 곡을 찾는 중입니다.");
+    display(undefined, "로컬 STT로 곡을 찾는 중입니다.");
     void (async () => {
-      await requestProviderPermissions([AUDD_API_URL]);
       const tab = await activeTab();
       if (tab?.id !== tabId || getVideoPage(tab.url)?.videoId !== videoId) {
         throw new Error("영상이 바뀌었습니다. 현재 재생 탭에서 다시 시도하세요.");

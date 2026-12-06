@@ -77,10 +77,16 @@ test("a stop queued for the previous video cannot release a reconfigured capture
   assert.equal(stoppedTracks, 1);
 });
 
+const fixtureLyrics = ["고요한 밤을 건너", "새벽 바람이 분다", "함께 먼 길을 걷자", "밝은 노래를 부르자"];
+const fixtureSong = {
+  id: "dawn", title: "새벽", artist: "테스트 밴드",
+  lines: fixtureLyrics.map((source, index) => ({ id: String(index), source, translation: "" }))
+};
+
 function workerHarness({
   model = "qwen3-asr-0.6b", baseUrl = "http://127.0.0.1:8765/v1", hostError,
   sttProvider = "whisper", initiallyListening = false, nativePermission = true, navigateWhenReady = false,
-  captureStopFails = false, openAiKey = "test-key", auddApiToken = "",
+  captureStopFails = false, openAiKey = "test-key", songLibrary = [fixtureSong],
   captureSongSample = async () => ({ ok: true, audioBase64: "bXVzaWM=", mimeType: "audio/webm;codecs=opus" })
 } = {}) {
   const commands = [];
@@ -160,12 +166,28 @@ function workerHarness({
   };
   const storage = {
     translatorSettings: {
-      officialCaptionPolicyVersion: 1, sttProvider, auddApiToken, whisper: { model, baseUrl }, openai: { apiKey: openAiKey }
+      officialCaptionPolicyVersion: 1, sttProvider, whisper: { model, baseUrl }, openai: { apiKey: openAiKey }
     },
     translatorSettingsRevision: 1,
     translatorTranslationConfigRevision: 1
   };
   const session = {};
+  const indexedDB = {
+    open() {
+      const request = { result: {
+        transaction() {
+          const transaction = { objectStore: () => ({ getAll: () => {
+            const read = { result: songLibrary };
+            queueMicrotask(() => { read.onsuccess(); transaction.oncomplete(); });
+            return read;
+          } }) };
+          return transaction;
+        }
+      } };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    }
+  };
   const chrome = {
     runtime,
     storage: {
@@ -190,21 +212,15 @@ function workerHarness({
   };
   vm.runInNewContext(workerScript, {
     chrome, console, URL, URLSearchParams, AbortController, AbortSignal, DOMException, TypeError, Response,
-    Blob, FormData, atob, setTimeout, clearTimeout,
+    Blob, FormData, atob, setTimeout, clearTimeout, indexedDB,
     fetch: async (target, init) => {
       const url = new URL(target);
       const path = url.pathname;
       events.push(path);
-      if (url.origin === "https://api.audd.io") {
-        songRequests.push({ token: init.body.get("api_token"), file: init.body.get("file"), redirect: init.redirect });
-        return Response.json({ status: "success", result: { title: "光", artist: "歌手" } });
-      }
-      if (url.origin === "https://lrclib.net") {
-        songRequests.push({ title: url.searchParams.get("track_name"), artist: url.searchParams.get("artist_name") });
-        return Response.json([
-          { id: 1, trackName: "光", artistName: "別の歌手", plainLyrics: "wrong\nwrong\nwrong\nwrong" },
-          { id: 2, trackName: "光", artistName: "歌手", syncedLyrics: "[00:01.00] 첫 줄\n둘째 줄\n셋째 줄\n넷째 줄" }
-        ]);
+      if (path === "/v1/audio/transcriptions") {
+        songRequests.push({ target, model: init.body.get("model"), mode: init.body.get("content_mode"),
+          file: init.body.get("file"), redirect: init.redirect });
+        return Response.json({ text: fixtureLyrics.slice(0, 2).join(" ") });
       }
       if (path === "/v1/realtime/translations/client_secrets") {
         realtimeRequests.push({ target, authorization: init.headers.Authorization, body: JSON.parse(init.body) });
@@ -242,32 +258,48 @@ function workerHarness({
 
 const audioLyricsLookup = { type: "AUDIO_LYRICS_LOOKUP", action: "find", tabId: 7, videoId: "chzzk:video:123456" };
 
-test("the popup identifies the captured song and receives lyrics for the matching artist", async () => {
-  const worker = workerHarness({ sttProvider: "realtimeTranslate", auddApiToken: "fixture-token" });
-  assert.equal((await worker.sendRuntime(audioLyricsLookup, popup)).ok, false);
-  assert.equal((await worker.capture()).ok, true);
-  const content = { id: extensionId, url: "https://chzzk.naver.com/video/123456", tab: { id: 7 } };
-  assert.equal((await worker.sendRuntime(audioLyricsLookup, content)).ok, false);
-  const contentSettings = await worker.sendRuntime({ type: "GET_SETTINGS" }, content);
-  assert.equal("auddApiToken" in contentSettings.settings, false);
-  assert.deepEqual(worker.songRequests, []);
+test("the popup uses the selected local Qwen or Whisper model and the local lyrics library", async () => {
+  for (const model of ["qwen3-asr-0.6b", "base"]) {
+    const worker = workerHarness({ model, sttProvider: "realtimeTranslate" });
+    assert.equal((await worker.sendRuntime(audioLyricsLookup, popup)).ok, false);
+    assert.equal((await worker.capture()).ok, true);
+    const content = { id: extensionId, url: "https://chzzk.naver.com/video/123456", tab: { id: 7 } };
+    assert.equal((await worker.sendRuntime(audioLyricsLookup, content)).ok, false);
+    assert.deepEqual(worker.songRequests, []);
+    worker.events.length = 0;
+    worker.updateSettings({ lyricsAssistEnabled: false });
 
-  const result = await worker.sendRuntime(audioLyricsLookup, popup);
-  assert.equal(result.ok, true, result.error);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.song)), { title: "光", artist: "歌手", lines: ["첫 줄", "둘째 줄", "셋째 줄", "넷째 줄"] });
-  assert.equal(worker.songRequests[0].token, "fixture-token");
-  assert.equal(await worker.songRequests[0].file.text(), "music");
-  assert.equal(worker.songRequests[0].redirect, "error");
-  assert.deepEqual(worker.songRequests[1], { title: "光", artist: "歌手" });
-  const saved = await worker.sendRuntime({ ...audioLyricsLookup, action: "status" }, popup);
-  assert.equal(saved.song.title, "光");
-  assert.ok(worker.tabMessages.some((message) => message.type === "LYRICS_ASSIST_STATUS" && message.state === "ready"));
+    const result = await worker.sendRuntime(audioLyricsLookup, popup);
+    assert.equal(result.ok, true, result.error);
+    assert.deepEqual(JSON.parse(JSON.stringify(result.song)), { title: fixtureSong.title, artist: fixtureSong.artist, lines: fixtureLyrics });
+    assert.deepEqual(worker.events, ["song sample", "/v1/audio/transcriptions"]);
+    const [{ file, ...request }] = worker.songRequests;
+    assert.equal(await file.text(), "music");
+    assert.deepEqual(request, { target: "http://127.0.0.1:8765/v1/audio/transcriptions", model, mode: "lyrics", redirect: "error" });
+    const saved = await worker.sendRuntime({ ...audioLyricsLookup, action: "status" }, popup);
+    assert.equal(saved.song.title, fixtureSong.title);
+    assert.ok(worker.tabMessages.some((message) => message.type === "LYRICS_ASSIST_STATUS" && message.state === "ready"));
+    assert.equal((await worker.sendRuntime({ type: "CORRECTION_LIBRARY_UPDATED" }, popup)).ok, true);
+    assert.equal((await worker.sendRuntime({ ...audioLyricsLookup, action: "status" }, popup)).song, undefined);
+  }
 });
 
-test("stopping capture cancels a song lookup before the sample is uploaded", async () => {
+test("song lookup declines a remote STT URL or an empty local lyrics library before recording", async () => {
+  for (const options of [{ baseUrl: "https://speech.example.test/v1" }, { songLibrary: [] }]) {
+    const worker = workerHarness({ sttProvider: "realtimeTranslate", ...options });
+    assert.equal((await worker.capture()).ok, true);
+    worker.events.length = 0;
+    const result = await worker.sendRuntime(audioLyricsLookup, popup);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /로컬 STT 주소|교정 사전/);
+    assert.deepEqual(worker.events, []);
+  }
+});
+
+test("stopping capture cancels a song lookup before transcription", async () => {
   let finishSample, sampleStarted;
   const started = new Promise((resolve) => { sampleStarted = resolve; });
-  const worker = workerHarness({ sttProvider: "realtimeTranslate", auddApiToken: "fixture-token", captureSongSample: () => {
+  const worker = workerHarness({ sttProvider: "realtimeTranslate", captureSongSample: () => {
     sampleStarted();
     return new Promise((resolve) => { finishSample = resolve; });
   } });

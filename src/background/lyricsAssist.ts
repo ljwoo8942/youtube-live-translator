@@ -23,7 +23,7 @@ export type LyricsMediaContext = {
 };
 
 export type LyricsCandidate = {
-  id: number;
+  id: number | string;
   trackName: string;
   artistName: string;
   durationSeconds?: number;
@@ -36,11 +36,11 @@ export type LyricsAssistSession = {
   videoId: string;
   candidates: LyricsCandidate[];
   activeLyrics: boolean;
-  selectedCandidateId?: number;
+  selectedCandidateId?: LyricsCandidate["id"];
   cursor: number;
   consecutiveMatches: number;
   consecutiveMisses: number;
-  pendingCandidateId?: number;
+  pendingCandidateId?: LyricsCandidate["id"];
   pendingLineIndex?: number;
 };
 
@@ -146,7 +146,7 @@ export async function searchLyricsCandidates(
     })
   );
 
-  const unique = new Map<number, LyricsCandidate>();
+  const unique = new Map<LyricsCandidate["id"], LyricsCandidate>();
   for (const candidate of resultGroups.flat()) {
     const existing = unique.get(candidate.id);
     if (!existing || (candidate.metadataScore ?? 0) > (existing.metadataScore ?? 0)) {
@@ -156,26 +156,6 @@ export async function searchLyricsCandidates(
   return [...unique.values()]
     .sort((left, right) => (right.metadataScore ?? 0) - (left.metadataScore ?? 0))
     .slice(0, MAX_CANDIDATES);
-}
-
-export async function searchLyricsForSong(
-  song: { title: string; artist: string },
-  signal: AbortSignal,
-  fetcher: typeof fetch = fetch
-): Promise<LyricsCandidate[]> {
-  const query = new URLSearchParams({ track_name: song.title, artist_name: song.artist });
-  const response = await fetcher(`${LRCLIB_SEARCH_URL}?${query}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]), redirect: "error"
-  });
-  if (!response.ok) throw new Error(`LRCLIB 가사 검색에 실패했습니다 (HTTP ${response.status}).`);
-  const records: unknown = await response.json();
-  if (!Array.isArray(records)) throw new Error("LRCLIB 가사 검색 응답을 읽지 못했습니다.");
-  const title = normalizeLyricText(song.title);
-  const artist = normalizeLyricText(song.artist);
-  return records.map(normalizeLyricsRecord).filter((candidate): candidate is LyricsCandidate =>
-    Boolean(candidate && title && artist &&
-      normalizeLyricText(candidate.trackName) === title && normalizeLyricText(candidate.artistName) === artist)
-  ).slice(0, 3);
 }
 
 export function assistLyricsSegment(
